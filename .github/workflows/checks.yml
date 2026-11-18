@@ -45,7 +45,7 @@ jobs:
       - name: Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
-        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DBinDir=..\..\target\debug packaging/windows/litz.iss'
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /DBinDir=..\..\target\debug /DDriverDir=..\..\crates\desktop\driver\out\Release\litzaudio packaging/windows/litz.iss'
       - name: Debian package
         if: runner.os == 'Linux'
         run: |
