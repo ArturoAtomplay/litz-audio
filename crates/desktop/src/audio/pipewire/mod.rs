@@ -148,8 +148,11 @@ fn serve(
         demand: demand_rx,
         wake: wake.clone(),
         reset: control.reset.clone(),
-        route: effective.clone(),
-        preferred: effective,
+        label: saved
+            .label
+            .clone()
+            .filter(|_| route == saved.route.as_ref()),
+        route: effective,
         resolved,
         outputs,
         revision: saved.revision,

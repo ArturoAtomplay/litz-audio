@@ -675,10 +675,15 @@ private fun ComputerOutput(
                 choose(null)
             }
             routes.endpoints.forEach { endpoint ->
+                val chosen = mirror?.name == endpoint.name
                 AudioChoiceRow(
                     endpoint.label,
-                    selected = mirror?.name == endpoint.name,
+                    selected = chosen,
                     enabled = enabled,
+                    description =
+                        stringResource(R.string.output_waiting).takeIf {
+                            chosen && routes.resolved != endpoint.name
+                        },
                 ) {
                     choose(endpoint.name)
                 }

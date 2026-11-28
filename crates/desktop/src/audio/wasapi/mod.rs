@@ -310,8 +310,8 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(shutdown), 1);
     }
     let saved = crate::settings::load()?;
-    let route = route.unwrap_or(match saved.route {
-        Some(route @ Route::Mirror { .. }) => route,
+    let route = route.unwrap_or(match &saved.route {
+        Some(route @ Route::Mirror { .. }) => route.clone(),
         _ => Route::Mirror { name: None },
     });
     let mut render = Render::open()
@@ -346,8 +346,11 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
             demand: requests,
             wake: wake.clone(),
             reset: reset.clone(),
-            route: effective.clone(),
-            preferred: effective,
+            label: saved
+                .label
+                .clone()
+                .filter(|_| saved.route.as_ref() == Some(&route)),
+            route: effective,
             resolved: Some(output),
             outputs,
             revision: saved.revision,

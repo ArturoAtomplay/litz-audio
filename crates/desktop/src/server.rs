@@ -60,10 +60,10 @@ pub struct Ports {
     pub demand: rtrb::Consumer<Demand>,
     pub wake: Wake,
     pub reset: Arc<AtomicBool>,
-    /// What is captured. While the chosen output is gone, the default one.
+    /// The output the person chose. While it is gone, `capture` is `None`.
     pub route: Option<Route>,
-    /// What the person chose, which `route` returns to once it is back.
-    pub preferred: Option<Route>,
+    /// The chosen output's label, to name it while it is gone.
+    pub label: Option<String>,
     pub resolved: Option<Resolved>,
     /// Marked changed whenever an output appears or goes away.
     pub outputs: tokio::sync::watch::Receiver<()>,
@@ -551,7 +551,17 @@ pub fn inventory(ports: &Ports) -> Pending<Vec<Endpoint>> {
 
 pub async fn desktop_routes(ports: &mut Ports) -> DesktopRoutes {
     let endpoints = listed(inventory(ports).await, Vec::new());
+    remember_label(ports, &endpoints);
     routes(ports, endpoints)
+}
+
+/// Keeps the chosen output's label, to name it while it is gone.
+pub fn remember_label(ports: &mut Ports, endpoints: &[Endpoint]) {
+    if let Some(Route::Mirror { name: Some(name) }) = &ports.route
+        && let Some(endpoint) = endpoints.iter().find(|endpoint| &endpoint.name == name)
+    {
+        ports.label = Some(endpoint.label.clone());
+    }
 }
 
 /// A slow or failed inventory keeps `last` rather than ending the session.
@@ -562,7 +572,15 @@ pub fn listed(inventory: transport::Result<Vec<Endpoint>>, last: Vec<Endpoint>) 
     })
 }
 
-pub fn routes(ports: &Ports, endpoints: Vec<Endpoint>) -> DesktopRoutes {
+/// A chosen output that is gone stays listed so the phone can name it.
+pub fn routes(ports: &Ports, mut endpoints: Vec<Endpoint>) -> DesktopRoutes {
+    if let Some(Route::Mirror { name: Some(name) }) = &ports.route
+        && !endpoints.iter().any(|endpoint| &endpoint.name == name)
+        && let Some(chosen) = Endpoint::new(name.clone(), ports.label.clone().unwrap_or_default())
+    {
+        endpoints.truncate(litz_core::protocol::MAX_ENDPOINTS - 1);
+        endpoints.push(chosen);
+    }
     DesktopRoutes {
         voice_runtime: None,
         platform: crate::audio::PLATFORM.into(),
@@ -611,7 +629,7 @@ mod tests {
             wake: Wake::try_new()?,
             reset: Arc::default(),
             route: None,
-            preferred: None,
+            label: None,
             resolved: None,
             outputs: Box::leak(Box::new(tokio::sync::watch::channel(()).0)).subscribe(),
             revision: 0,

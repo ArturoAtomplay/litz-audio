@@ -3,7 +3,7 @@ use crate::log::{info, warning};
 use crate::pairing::Hub;
 use crate::server::{
     CaptureRoute, Pending, Ports, capture_active, desktop_routes, install_capture, inventory,
-    listed, open_capture, routes,
+    listed, open_capture, remember_label, routes,
 };
 use litz_core::{
     media::{
@@ -72,8 +72,11 @@ type Applied = Option<(CaptureRoute, std::result::Result<(), String>)>;
 /// branch and reads no further request until it settles, so requests keep
 /// their order while audio keeps flowing.
 enum RouteWork {
+    /// Lists the outputs. `recover` reopens the chosen output if it is listed
+    /// again while listening waits for it.
     Inventory {
         request_id: u32,
+        recover: bool,
         task: Pending<Vec<Endpoint>>,
     },
     Apply {
@@ -81,21 +84,18 @@ enum RouteWork {
         route: Route,
         task: Pending<Applied>,
     },
-    /// Replaces a capture whose output went away, for a pending playback
-    /// start or for listening that is already running.
+    /// Opens the chosen output again, for a pending playback start or for
+    /// listening that lost it.
     Reopen {
         start: Option<(u32, Config)>,
-        task: Pending<Option<(Route, CaptureRoute)>>,
+        task: Pending<Option<CaptureRoute>>,
     },
-    /// Looks for the chosen output while listening falls back to the default.
-    Recheck { task: Pending<Vec<Endpoint>> },
 }
 
 enum RouteDone {
     Inventory(Result<Vec<Endpoint>>),
     Apply(Result<Applied>),
-    Reopen(Result<Option<(Route, CaptureRoute)>>),
-    Recheck(Result<Vec<Endpoint>>),
+    Reopen(Result<Option<CaptureRoute>>),
 }
 
 async fn route_done(work: &mut RouteWork) -> RouteDone {
@@ -103,25 +103,21 @@ async fn route_done(work: &mut RouteWork) -> RouteDone {
         RouteWork::Inventory { task, .. } => RouteDone::Inventory(task.await),
         RouteWork::Apply { task, .. } => RouteDone::Apply(task.await),
         RouteWork::Reopen { task, .. } => RouteDone::Reopen(task.await),
-        RouteWork::Recheck { task } => RouteDone::Recheck(task.await),
     }
 }
 
-/// The chosen output while it exists, otherwise the default one.
-fn reopen(ports: &Ports) -> Pending<Option<(Route, CaptureRoute)>> {
-    let default = Route::Mirror { name: None };
-    let chosen = ports.preferred.clone().unwrap_or(default.clone());
-    let first = open_capture(ports, chosen.clone());
-    let fallback = (chosen != default).then(|| open_capture(ports, default.clone()));
-    Box::pin(async move {
-        if let Some(next) = first.await.ok().flatten() {
-            return Ok(Some((chosen, next)));
-        }
-        let Some(fallback) = fallback else {
-            return Ok(None);
-        };
-        Ok(fallback.await.ok().flatten().map(|next| (default, next)))
-    })
+fn chosen(ports: &Ports) -> Route {
+    ports.route.clone().unwrap_or(Route::Mirror { name: None })
+}
+
+fn label(route: &Route, endpoints: &[Endpoint]) -> Option<String> {
+    let Route::Mirror { name: Some(name) } = route else {
+        return None;
+    };
+    endpoints
+        .iter()
+        .find(|endpoint| &endpoint.name == name)
+        .map(|endpoint| endpoint.label.clone())
 }
 
 /// Workers join their thread on drop; never do that on the runtime.
@@ -148,6 +144,8 @@ struct Streaming<'a> {
     mic_start: Option<MicStart>,
     voice_change: Option<VoiceChange>,
     route_work: Option<RouteWork>,
+    /// The capture failed while listening and is reopened once route work settles.
+    lost: bool,
     advertised: DesktopRoutes,
     packet: [u8; MAX_DATAGRAM],
     sender: MediaSender,
@@ -199,6 +197,7 @@ impl<'a> Streaming<'a> {
             mic_start: None,
             voice_change: None,
             route_work: None,
+            lost: false,
             advertised,
             packet: [0; MAX_DATAGRAM],
             sender: MediaSender::default(),
@@ -218,9 +217,11 @@ impl<'a> Streaming<'a> {
                 prepared = async { (&mut self.mic_start.as_mut().unwrap().worker).await },
                     if self.mic_start.is_some() => self.mic_ready(prepared).await?,
                 changed = async { self.ports.outputs.changed().await },
-                    if self.awaiting_preferred() => {
+                    if self.route_work.is_none() => {
                     changed.map_err(|_| "audio loop closed")?;
-                    self.route_work = Some(RouteWork::Recheck {
+                    self.route_work = Some(RouteWork::Inventory {
+                        request_id: 0,
+                        recover: true,
                         task: inventory(self.ports),
                     });
                 }
@@ -352,7 +353,8 @@ impl<'a> Streaming<'a> {
                         .revision
                         .checked_add(1)
                         .ok_or("settings revision exhausted")?,
-                    route: self.ports.preferred.clone(),
+                    route: self.ports.route.clone(),
+                    label: self.ports.label.clone(),
                     voice: settings,
                 };
                 let task = tokio::task::spawn_blocking(move || {
@@ -415,17 +417,46 @@ impl<'a> Streaming<'a> {
         }
         self.route_work = Some(RouteWork::Inventory {
             request_id: 0,
+            recover: false,
             task: inventory(self.ports),
         });
     }
 
+    fn listed_again(&self, endpoints: &[Endpoint]) -> bool {
+        self.encoder.is_some()
+            && self.ports.capture.is_none()
+            && match &self.ports.route {
+                Some(Route::Mirror { name: Some(name) }) => {
+                    endpoints.iter().any(|endpoint| &endpoint.name == name)
+                }
+                _ => true,
+            }
+    }
+
     async fn route_finished(&mut self, done: RouteDone) -> Result<()> {
         match (self.route_work.take(), done) {
-            (Some(RouteWork::Inventory { request_id, .. }), RouteDone::Inventory(endpoints)) => {
+            (
+                Some(RouteWork::Inventory {
+                    request_id,
+                    recover,
+                    ..
+                }),
+                RouteDone::Inventory(endpoints),
+            ) => {
                 let last = std::mem::take(&mut self.advertised.endpoints);
-                self.advertised = routes(self.ports, listed(endpoints, last));
+                let endpoints = listed(endpoints, last);
+                let back = recover && self.listed_again(&endpoints);
+                remember_label(self.ports, &endpoints);
+                self.advertised = routes(self.ports, endpoints);
                 self.advertised.voice_runtime = self.voice_runtime();
-                self.reply(request_id, self.capabilities()).await
+                self.reply(request_id, self.capabilities()).await?;
+                if back {
+                    self.route_work = Some(RouteWork::Reopen {
+                        start: None,
+                        task: open_capture(self.ports, chosen(self.ports)),
+                    });
+                }
+                Ok(())
             }
             (
                 Some(RouteWork::Apply {
@@ -439,8 +470,9 @@ impl<'a> Streaming<'a> {
                 if let Err(error) = persisted {
                     warning!("route applied but settings persistence failed: {error}");
                 }
-                self.ports.preferred = Some(route.clone());
+                self.ports.label = label(&route, &self.advertised.endpoints);
                 install_capture(self.ports, route, next);
+                self.lost = false;
                 info!("output set to {}", self.describe(self.ports.route.as_ref()));
                 self.ports.revision = self
                     .ports
@@ -453,59 +485,35 @@ impl<'a> Streaming<'a> {
                 self.reply(request_id, self.status()).await
             }
             (Some(RouteWork::Reopen { start, .. }), RouteDone::Reopen(reopened)) => {
-                let Some((route, next)) = reopened? else {
-                    return match start {
-                        Some((request_id, _)) => self.error(request_id, Code::RouteConflict).await,
-                        None => self.stop_listening().await,
-                    };
-                };
-                if self.ports.route.as_ref() != Some(&route) {
-                    if self.ports.preferred.as_ref() == Some(&route) {
-                        info!(
-                            "{} is back; capturing it again",
-                            self.describe(Some(&route))
-                        );
-                    } else {
-                        warning!(
-                            "{} went away; capturing the default output instead",
-                            self.describe(self.ports.preferred.as_ref())
-                        );
+                let route = chosen(self.ports);
+                match reopened {
+                    Ok(Some(next)) => {
+                        install_capture(self.ports, route, next);
+                        self.lost = false;
+                        self.captured_frames = 0;
+                        if start.is_none() {
+                            if capture_active(self.ports, true).await.is_ok() {
+                                info!(
+                                    "capturing {} again",
+                                    self.describe(self.ports.route.as_ref())
+                                );
+                            } else {
+                                self.drop_capture();
+                            }
+                        }
                     }
-                    self.ports.revision = self
-                        .ports
-                        .revision
-                        .checked_add(1)
-                        .ok_or("settings revision exhausted")?;
-                    self.session.revision = self.ports.revision;
+                    Ok(None) => {}
+                    Err(error) => warning!("capture route unavailable: {error}"),
                 }
-                install_capture(self.ports, route, next);
-                self.captured_frames = 0;
-                self.advertised.revision = self.ports.revision;
-                self.advertised.effective = self.ports.route.clone();
-                self.advertised.resolved = self.ports.output();
-                self.reply(0, self.capabilities()).await?;
-                match start {
-                    Some((request_id, config)) => {
-                        let reply = self.start_playback(config).await?;
-                        self.reply(request_id, reply).await
-                    }
-                    None if capture_active(self.ports, true).await.is_ok() => Ok(()),
-                    None => self.stop_listening().await,
+                if let Some((request_id, config)) = start {
+                    let reply = self.start_playback(config).await?;
+                    self.reply(request_id, reply).await?;
                 }
-            }
-            (Some(RouteWork::Recheck { .. }), RouteDone::Recheck(endpoints)) => {
-                let back = match (&self.ports.preferred, endpoints) {
-                    (Some(Route::Mirror { name: Some(name) }), Ok(endpoints)) => {
-                        endpoints.iter().any(|endpoint| &endpoint.name == name)
-                    }
-                    _ => false,
-                };
-                if back {
-                    self.route_work = Some(RouteWork::Reopen {
-                        start: None,
-                        task: reopen(self.ports),
-                    });
-                }
+                self.route_work = Some(RouteWork::Inventory {
+                    request_id: 0,
+                    recover: false,
+                    task: inventory(self.ports),
+                });
                 Ok(())
             }
             _ => Err("route work out of order".into()),
@@ -526,6 +534,7 @@ impl<'a> Streaming<'a> {
             Message::Capabilities { .. } => {
                 self.route_work = Some(RouteWork::Inventory {
                     request_id: id,
+                    recover: false,
                     task: inventory(self.ports),
                 });
                 return Ok(None);
@@ -588,12 +597,11 @@ impl<'a> Streaming<'a> {
         let encoder = Encoder::try_new(config)?;
         if self.ports.capture.is_none()
             || self.ports.capture_fault.load(Ordering::Acquire)
-            || self.ports.route != self.ports.preferred
             || !self.activate_capture().await
         {
             self.route_work = Some(RouteWork::Reopen {
                 start: Some((request_id, config)),
-                task: reopen(self.ports),
+                task: open_capture(self.ports, chosen(self.ports)),
             });
             return Ok(None);
         }
@@ -607,8 +615,9 @@ impl<'a> Streaming<'a> {
                 .endpoints
                 .iter()
                 .find(|endpoint| endpoint.name == name)
-                .map_or(name, |endpoint| endpoint.label.as_str())
-                .to_owned()
+                .map(|endpoint| endpoint.label.clone())
+                .or_else(|| self.ports.label.clone())
+                .unwrap_or_else(|| name.to_owned())
         };
         match route {
             Some(Route::Mirror { name: Some(name) }) => label(name),
@@ -627,9 +636,10 @@ impl<'a> Streaming<'a> {
         capture_active(self.ports, true).await.is_ok()
     }
 
+    /// Listening to an output that is gone starts silent and waits for it.
     async fn start_playback(&mut self, config: Config) -> Result<Message> {
         let encoder = Encoder::try_new(config)?;
-        if !self.activate_capture().await {
+        if self.ports.capture.is_some() && !self.activate_capture().await {
             return Ok(Message::Error {
                 code: Code::RouteConflict,
             });
@@ -641,16 +651,19 @@ impl<'a> Streaming<'a> {
         self.encoder = Some(encoder);
         self.captured_frames = 0;
         self.session.start(config).map_err(|_| "start")?;
-        info!("listening to {}", self.describe(self.ports.route.as_ref()));
+        let output = self.describe(self.ports.route.as_ref());
+        if self.ports.capture.is_some() {
+            info!("listening to {output}");
+        } else {
+            warning!("listening to {output}, which is not connected; waiting for it");
+        }
         Ok(self.status())
     }
 
-    async fn stop_listening(&mut self) -> Result<()> {
-        warning!("listening stopped: no output can be captured");
-        self.session.stop(Stream::Playback);
-        self.encoder = None;
+    fn drop_capture(&mut self) {
+        self.ports.capture = None;
+        self.ports.resolved = None;
         self.captured_frames = 0;
-        self.error(0, Code::RouteConflict).await
     }
 
     async fn stop(&mut self, stream: Stream) -> Result<Message> {
@@ -742,6 +755,7 @@ impl<'a> Streaming<'a> {
                 .revision
                 .checked_add(1)
                 .ok_or("settings revision exhausted")?,
+            label: label(&route, &self.advertised.endpoints),
             route: Some(route.clone()),
             voice: self.ports.voice,
         };
@@ -861,27 +875,30 @@ impl<'a> Streaming<'a> {
         if !failed {
             return Ok(());
         }
-        self.ports.capture = None;
-        self.ports.resolved = None;
+        if self.encoder.is_some() {
+            warning!(
+                "lost {}; listening waits for it",
+                self.describe(self.ports.route.as_ref())
+            );
+        }
+        self.drop_capture();
+        self.lost = true;
         self.recover_capture();
         Ok(())
     }
 
-    /// Listening on the default output because the chosen one is gone.
-    fn awaiting_preferred(&self) -> bool {
-        self.encoder.is_some()
-            && self.route_work.is_none()
-            && self.ports.route != self.ports.preferred
-            && matches!(self.ports.preferred, Some(Route::Mirror { name: Some(_) }))
-    }
-
-    /// Listening that lost its capture reopens it once other route work settles.
+    /// A capture that failed while listening is tried once more after other
+    /// route work settles; if its output is gone, a later output change
+    /// brings it back.
     fn recover_capture(&mut self) {
-        if self.encoder.is_some() && self.ports.capture.is_none() && self.route_work.is_none() {
-            self.route_work = Some(RouteWork::Reopen {
-                start: None,
-                task: reopen(self.ports),
-            });
+        if self.lost && self.route_work.is_none() {
+            self.lost = false;
+            if self.encoder.is_some() && self.ports.capture.is_none() {
+                self.route_work = Some(RouteWork::Reopen {
+                    start: None,
+                    task: open_capture(self.ports, chosen(self.ports)),
+                });
+            }
         }
     }
 }
@@ -981,7 +998,7 @@ mod tests {
             wake: litz_core::wake::Wake::try_new()?,
             reset: Arc::default(),
             route: None,
-            preferred: None,
+            label: None,
             resolved: None,
             outputs: Box::leak(Box::new(tokio::sync::watch::channel(()).0)).subscribe(),
             revision: 0,
@@ -1127,22 +1144,6 @@ mod tests {
         Ok(())
     }
 
-    /// An audio thread where only the default output can be captured.
-    fn default_output_only() -> crate::audio::CommandSender {
-        audio_thread(|operation| match operation {
-            CaptureOperation::Active(_, reply) => drop(reply.send(true)),
-            CaptureOperation::Inventory(reply) => drop(reply.send(Ok(Vec::new()))),
-            CaptureOperation::Route(route, reply) => {
-                let opened = (route == Route::Mirror { name: None }).then(|| CaptureRoute {
-                    samples: rtrb::RingBuffer::new(1).1,
-                    fault: Arc::default(),
-                    resolved: tokio::sync::watch::channel(Some("speakers".into())).1,
-                });
-                drop(reply.send(opened));
-            }
-        })
-    }
-
     async fn reply(control: &mut Control, request_id: u32) -> Result<Message> {
         loop {
             let record = tokio::time::timeout(Duration::from_secs(10), control.read()).await??;
@@ -1161,68 +1162,6 @@ mod tests {
                 ..
             }
         )
-    }
-
-    #[tokio::test]
-    async fn listening_starts_on_the_default_output_when_the_chosen_one_is_gone() -> Result<()> {
-        let mut ports = ports(default_output_only())?;
-        ports.route = Some(Route::Mirror {
-            name: Some("headphones".into()),
-        });
-        ports.preferred = ports.route.clone();
-        let (_client, mut control) = phone(ports).await?;
-        let playback = Config {
-            stream: Stream::Playback,
-            epoch: 1,
-        };
-        control
-            .write(&Record::new(1, Message::Start(playback)))
-            .await?;
-        assert!(listening(&reply(&mut control, 1).await?));
-        control
-            .write(&Record::new(2, Message::Capabilities { desktop: None }))
-            .await?;
-        let Message::Capabilities {
-            desktop: Some(desktop),
-        } = reply(&mut control, 2).await?
-        else {
-            return Err("expected routes".into());
-        };
-        assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn listening_moves_to_the_default_output_when_the_chosen_one_goes_away() -> Result<()> {
-        let mut ports = ports(default_output_only())?;
-        let fault = ports.capture_fault.clone();
-        let wake = ports.wake.clone();
-        ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Some(Route::Mirror {
-            name: Some("headphones".into()),
-        });
-        ports.preferred = ports.route.clone();
-        let (_client, mut control) = phone(ports).await?;
-        let playback = Config {
-            stream: Stream::Playback,
-            epoch: 1,
-        };
-        control
-            .write(&Record::new(1, Message::Start(playback)))
-            .await?;
-        assert!(listening(&reply(&mut control, 1).await?));
-        fault.store(true, Ordering::Release);
-        wake.signal();
-        let Message::Capabilities {
-            desktop: Some(desktop),
-        } = pushed(&mut control).await?
-        else {
-            return Err("expected the default output".into());
-        };
-        assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
-        control.write(&Record::new(2, Message::GetState {})).await?;
-        assert!(listening(&reply(&mut control, 2).await?));
-        Ok(())
     }
 
     #[tokio::test]
@@ -1249,7 +1188,6 @@ mod tests {
         }))?;
         ports.capture = Some(rtrb::RingBuffer::new(1).1);
         ports.route = Some(chosen.clone());
-        ports.preferred = ports.route.clone();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
@@ -1263,30 +1201,167 @@ mod tests {
         Ok(())
     }
 
+    /// An audio thread where the chosen "headphones" can come and go. It
+    /// records every route it is asked to open.
+    fn headphones(
+        present: Arc<AtomicBool>,
+        opened: Arc<std::sync::Mutex<Vec<Route>>>,
+    ) -> crate::audio::CommandSender {
+        audio_thread(move |operation| match operation {
+            CaptureOperation::Active(_, reply) => drop(reply.send(true)),
+            CaptureOperation::Inventory(reply) => {
+                let endpoints = present.load(Ordering::Acquire).then(|| Endpoint {
+                    name: "headphones".into(),
+                    label: "Headphones".into(),
+                });
+                drop(reply.send(Ok(endpoints.into_iter().collect())));
+            }
+            CaptureOperation::Route(route, reply) => {
+                opened.lock().unwrap().push(route.clone());
+                let resolved = match &route {
+                    Route::Mirror { name: None } => Some("speakers".to_owned()),
+                    Route::Mirror { name: Some(name) } => {
+                        present.load(Ordering::Acquire).then(|| name.clone())
+                    }
+                    Route::PhoneOnly => None,
+                };
+                drop(reply.send(resolved.map(|resolved| CaptureRoute {
+                    samples: rtrb::RingBuffer::new(1).1,
+                    fault: Arc::default(),
+                    resolved: tokio::sync::watch::channel(Some(resolved)).1,
+                })));
+            }
+        })
+    }
+
+    /// The routes the phone is told about until one satisfies `done`.
+    async fn advertised_until(
+        control: &mut Control,
+        done: impl Fn(&DesktopRoutes) -> bool,
+    ) -> Result<DesktopRoutes> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let record = tokio::time::timeout_at(deadline, control.read()).await??;
+            if let Message::Capabilities {
+                desktop: Some(desktop),
+            } = record.message
+                && done(&desktop)
+            {
+                return Ok(desktop);
+            }
+        }
+    }
+
+    fn headphones_route() -> Route {
+        Route::Mirror {
+            name: Some("headphones".into()),
+        }
+    }
+
     #[tokio::test]
-    async fn an_output_lost_while_listing_outputs_still_moves_to_the_default() -> Result<()> {
+    async fn listening_to_a_chosen_output_that_is_gone_waits_for_it() -> Result<()> {
+        let present = Arc::new(AtomicBool::new(false));
+        let opened = Arc::default();
+        let mut ports = ports(headphones(present.clone(), Arc::clone(&opened)))?;
+        let (outputs, changed) = tokio::sync::watch::channel(());
+        ports.outputs = changed;
+        ports.route = Some(headphones_route());
+        ports.label = Some("Headphones".into());
+        let (_client, mut control) = phone(ports).await?;
+        let playback = Config {
+            stream: Stream::Playback,
+            epoch: 1,
+        };
+        control
+            .write(&Record::new(1, Message::Start(playback)))
+            .await?;
+        assert!(listening(&reply(&mut control, 1).await?));
+        let gone = advertised_until(&mut control, |_| true).await?;
+        assert_eq!(gone.effective, Some(headphones_route()));
+        assert_eq!(gone.resolved, None);
+        assert!(
+            gone.endpoints
+                .iter()
+                .any(|e| e.name == "headphones" && e.label == "Headphones"),
+            "the chosen output must stay listed while it is gone"
+        );
+        present.store(true, Ordering::Release);
+        outputs.send_replace(());
+        let back = advertised_until(&mut control, |d| d.resolved.is_some()).await?;
+        assert_eq!(back.resolved.as_deref(), Some("headphones"));
+        assert_eq!(back.effective, Some(headphones_route()));
+        control.write(&Record::new(2, Message::GetState {})).await?;
+        assert!(listening(&reply(&mut control, 2).await?));
+        assert!(
+            !opened
+                .lock()
+                .unwrap()
+                .contains(&Route::Mirror { name: None }),
+            "the default output must never be captured instead"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listening_keeps_the_chosen_output_while_it_comes_and_goes() -> Result<()> {
+        let present = Arc::new(AtomicBool::new(true));
+        let opened = Arc::default();
+        let mut ports = ports(headphones(present.clone(), Arc::clone(&opened)))?;
+        let (outputs, changed) = tokio::sync::watch::channel(());
+        ports.outputs = changed;
+        let fault = ports.capture_fault.clone();
+        let wake = ports.wake.clone();
+        ports.capture = Some(rtrb::RingBuffer::new(1).1);
+        ports.route = Some(headphones_route());
+        let (_client, mut control) = phone(ports).await?;
+        let playback = Config {
+            stream: Stream::Playback,
+            epoch: 1,
+        };
+        control
+            .write(&Record::new(1, Message::Start(playback)))
+            .await?;
+        assert!(listening(&reply(&mut control, 1).await?));
+        control
+            .write(&Record::new(2, Message::Capabilities { desktop: None }))
+            .await?;
+        reply(&mut control, 2).await?;
+        present.store(false, Ordering::Release);
+        fault.store(true, Ordering::Release);
+        wake.signal();
+        let gone = advertised_until(&mut control, |d| d.resolved.is_none()).await?;
+        assert_eq!(gone.effective, Some(headphones_route()));
+        assert!(gone.endpoints.iter().any(|e| e.label == "Headphones"));
+        control.write(&Record::new(3, Message::GetState {})).await?;
+        assert!(listening(&reply(&mut control, 3).await?));
+        present.store(true, Ordering::Release);
+        outputs.send_replace(());
+        let back = advertised_until(&mut control, |d| d.resolved.is_some()).await?;
+        assert_eq!(back.resolved.as_deref(), Some("headphones"));
+        assert!(
+            !opened
+                .lock()
+                .unwrap()
+                .contains(&Route::Mirror { name: None }),
+            "the default output must never be captured instead"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_output_lost_while_listing_outputs_keeps_listening() -> Result<()> {
         let mut ports = ports(audio_thread(|operation| match operation {
             CaptureOperation::Active(_, reply) => drop(reply.send(true)),
             CaptureOperation::Inventory(reply) => {
                 std::thread::sleep(Duration::from_millis(300));
                 drop(reply.send(Ok(Vec::new())));
             }
-            CaptureOperation::Route(route, reply) => {
-                let opened = (route == Route::Mirror { name: None }).then(|| CaptureRoute {
-                    samples: rtrb::RingBuffer::new(1).1,
-                    fault: Arc::default(),
-                    resolved: tokio::sync::watch::channel(Some("speakers".into())).1,
-                });
-                drop(reply.send(opened));
-            }
+            CaptureOperation::Route(_, reply) => drop(reply.send(None)),
         }))?;
         let fault = ports.capture_fault.clone();
         let wake = ports.wake.clone();
         ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Some(Route::Mirror {
-            name: Some("headphones".into()),
-        });
-        ports.preferred = ports.route.clone();
+        ports.route = Some(headphones_route());
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
@@ -1303,126 +1378,10 @@ mod tests {
         fault.store(true, Ordering::Release);
         wake.signal();
         reply(&mut control, 2).await?;
-        let Message::Capabilities {
-            desktop: Some(desktop),
-        } = pushed(&mut control).await?
-        else {
-            return Err("expected the default output".into());
-        };
-        assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
+        let gone = advertised_until(&mut control, |d| d.resolved.is_none()).await?;
+        assert_eq!(gone.effective, Some(headphones_route()));
         control.write(&Record::new(3, Message::GetState {})).await?;
         assert!(listening(&reply(&mut control, 3).await?));
-        Ok(())
-    }
-
-    /// An audio thread where the chosen "headphones" can come and go.
-    fn headphones(present: Arc<AtomicBool>) -> crate::audio::CommandSender {
-        audio_thread(move |operation| match operation {
-            CaptureOperation::Active(_, reply) => drop(reply.send(true)),
-            CaptureOperation::Inventory(reply) => {
-                let endpoints = present.load(Ordering::Acquire).then(|| Endpoint {
-                    name: "headphones".into(),
-                    label: "Headphones".into(),
-                });
-                drop(reply.send(Ok(endpoints.into_iter().collect())));
-            }
-            CaptureOperation::Route(route, reply) => {
-                let opens = match &route {
-                    Route::Mirror { name: None } => true,
-                    Route::Mirror { name: Some(_) } => present.load(Ordering::Acquire),
-                    Route::PhoneOnly => false,
-                };
-                drop(reply.send(opens.then(|| CaptureRoute {
-                    samples: rtrb::RingBuffer::new(1).1,
-                    fault: Arc::default(),
-                    resolved: tokio::sync::watch::channel(Some("speakers".into())).1,
-                })));
-            }
-        })
-    }
-
-    async fn effective(control: &mut Control) -> Result<Option<Route>> {
-        let Message::Capabilities {
-            desktop: Some(desktop),
-        } = tokio::time::timeout(Duration::from_secs(5), control.read())
-            .await??
-            .message
-        else {
-            return Err("expected the outputs".into());
-        };
-        Ok(desktop.effective)
-    }
-
-    #[tokio::test]
-    async fn listening_returns_to_the_chosen_output_once_it_is_back() -> Result<()> {
-        let present = Arc::new(AtomicBool::new(true));
-        let mut ports = ports(headphones(present.clone()))?;
-        let (outputs, changed) = tokio::sync::watch::channel(());
-        ports.outputs = changed;
-        let fault = ports.capture_fault.clone();
-        let wake = ports.wake.clone();
-        let chosen = Route::Mirror {
-            name: Some("headphones".into()),
-        };
-        ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Some(chosen.clone());
-        ports.preferred = ports.route.clone();
-        let (_client, mut control) = phone(ports).await?;
-        let playback = Config {
-            stream: Stream::Playback,
-            epoch: 1,
-        };
-        control
-            .write(&Record::new(1, Message::Start(playback)))
-            .await?;
-        assert!(listening(&reply(&mut control, 1).await?));
-        present.store(false, Ordering::Release);
-        fault.store(true, Ordering::Release);
-        wake.signal();
-        assert_eq!(
-            effective(&mut control).await?,
-            Some(Route::Mirror { name: None })
-        );
-        present.store(true, Ordering::Release);
-        outputs.send_replace(());
-        assert_eq!(effective(&mut control).await?, Some(chosen));
-        control.write(&Record::new(2, Message::GetState {})).await?;
-        assert!(listening(&reply(&mut control, 2).await?));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn listening_starts_on_the_chosen_output_once_it_is_back() -> Result<()> {
-        let mut ports = ports(headphones(Arc::new(AtomicBool::new(true))))?;
-        ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Some(Route::Mirror { name: None });
-        ports.preferred = Some(Route::Mirror {
-            name: Some("headphones".into()),
-        });
-        let (_client, mut control) = phone(ports).await?;
-        let playback = Config {
-            stream: Stream::Playback,
-            epoch: 1,
-        };
-        control
-            .write(&Record::new(1, Message::Start(playback)))
-            .await?;
-        assert!(listening(&reply(&mut control, 1).await?));
-        control
-            .write(&Record::new(2, Message::Capabilities { desktop: None }))
-            .await?;
-        let Message::Capabilities {
-            desktop: Some(desktop),
-        } = reply(&mut control, 2).await?
-        else {
-            return Err("expected the outputs".into());
-        };
-        assert_eq!(
-            desktop.effective,
-            Some(Route::Mirror {
-                name: Some("headphones".into())
-            })
-        );
         Ok(())
     }
 
@@ -1440,7 +1399,6 @@ mod tests {
         let (output, resolved) = tokio::sync::watch::channel(Some("first".into()));
         ports.capture = Some(rtrb::RingBuffer::new(1).1);
         ports.route = Some(Route::Mirror { name: None });
-        ports.preferred = ports.route.clone();
         ports.resolved = Some(resolved);
         let (_client, mut control) = phone(ports).await?;
         control.write(&Record::new(1, Message::GetState {})).await?;
@@ -1467,7 +1425,6 @@ mod tests {
         };
         ports.capture = Some(samples);
         ports.route = Some(chosen.clone());
-        ports.preferred = ports.route.clone();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,

@@ -7,6 +7,9 @@ use std::path::Path;
 pub struct Settings {
     pub revision: u64,
     pub route: Option<Route>,
+    /// The chosen output's label, to name it while it is gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default)]
     pub voice: litz_core::protocol::VoiceSettings,
 }
@@ -53,11 +56,13 @@ mod tests {
             route: Some(Route::Mirror {
                 name: Some("alsa_output.physical".into()),
             }),
+            label: Some("Speakers".into()),
         };
         write(&path, &settings).unwrap();
         let restored: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(restored.revision, 7);
         assert_eq!(restored.route, settings.route);
+        assert_eq!(restored.label, settings.label);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();

@@ -473,8 +473,11 @@ fn serve_connected(
         demand: demand_rx,
         wake: wake.clone(),
         reset: control.reset.clone(),
+        label: saved
+            .label
+            .clone()
+            .filter(|_| saved.route.as_ref() == Some(&route)),
         route: Some(route.clone()),
-        preferred: Some(route),
         resolved: capture.as_ref().map(|c| c.resolved.subscribe()),
         outputs,
         revision: saved.revision,

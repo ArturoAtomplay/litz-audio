@@ -51,9 +51,11 @@ internal fun routeDescription(route: Route?, inventory: DesktopRoutes): String =
                         inventory.endpoints.firstOrNull { it.name == resolved }?.label ?: resolved
                     stringResource(R.string.route_default, label)
                 } ?: stringResource(R.string.route_default_unavailable)
-            } else
-                inventory.endpoints.firstOrNull { it.name == name }?.label
-                    ?: stringResource(R.string.route_disappeared_choose)
+            } else {
+                val label = inventory.endpoints.firstOrNull { it.name == name }?.label ?: name
+                if (inventory.resolved == name) label
+                else stringResource(R.string.route_disconnected, label)
+            }
         }
     }
 

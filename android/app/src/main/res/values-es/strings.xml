@@ -82,7 +82,8 @@
     <string name="output_default_description">Sigue a tu computadora cuando cambia de salida</string>
     <string name="route_default">Predeterminada · %1$s</string>
     <string name="route_default_unavailable">Salida predeterminada · no disponible</string>
-    <string name="route_disappeared_choose">La salida desapareció · elige otra</string>
+    <string name="route_disconnected">%1$s · desconectada</string>
+    <string name="output_waiting">Desconectada; Litz la espera</string>
 
     <!-- Settings -->
     <string name="settings_phone_microphone">Micrófono del teléfono</string>

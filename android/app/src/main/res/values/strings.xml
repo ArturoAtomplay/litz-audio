@@ -85,7 +85,8 @@
     <string name="output_default_description">Follows your computer when it changes output</string>
     <string name="route_default">Default · %1$s</string>
     <string name="route_default_unavailable">Default output · unavailable</string>
-    <string name="route_disappeared_choose">Output disappeared · choose another</string>
+    <string name="route_disconnected">%1$s · disconnected</string>
+    <string name="output_waiting">Disconnected; Litz waits for it</string>
 
     <!-- Settings -->
     <string name="settings_phone_microphone">Phone microphone</string>
