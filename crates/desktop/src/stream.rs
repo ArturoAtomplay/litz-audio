@@ -225,8 +225,8 @@ impl<'a> Streaming<'a> {
                         self.route_finished(done).await?;
                         self.recover_capture();
                     }
-                moved = async { self.ports.resolved.as_mut().unwrap().changed().await },
-                    if self.ports.resolved.is_some() && self.route_work.is_none() => {
+                moved = async { self.ports.capture.as_mut().unwrap().resolved.changed().await },
+                    if self.ports.capture.is_some() && self.route_work.is_none() => {
                         self.output_moved(moved.is_ok());
                     }
                 request = self.control.read(), if self.route_work.is_none() => {
@@ -277,7 +277,7 @@ impl<'a> Streaming<'a> {
 
     fn drain_capture(&mut self) {
         if let Some(capture) = &mut self.ports.capture {
-            while capture.pop().is_ok() {}
+            while capture.samples.pop().is_ok() {}
         }
     }
 
@@ -405,7 +405,7 @@ impl<'a> Streaming<'a> {
 
     fn output_moved(&mut self, open: bool) {
         if !open {
-            self.ports.resolved = None;
+            self.lose_capture();
             return;
         }
         self.route_work = Some(RouteWork::Inventory {
@@ -491,8 +491,11 @@ impl<'a> Streaming<'a> {
                             }
                         }
                     }
-                    Ok(None) => {}
-                    Err(error) => warning!("capture route unavailable: {error}"),
+                    Ok(None) => self.drop_capture(),
+                    Err(error) => {
+                        warning!("capture route unavailable: {error}");
+                        self.drop_capture();
+                    }
                 }
                 if let Some((request_id, config)) = start {
                     let reply = self.start_playback(config).await?;
@@ -584,8 +587,11 @@ impl<'a> Streaming<'a> {
             return Ok(None);
         }
         let encoder = Encoder::try_new(config)?;
-        if self.ports.capture.is_none()
-            || self.ports.capture_fault.load(Ordering::Acquire)
+        if self
+            .ports
+            .capture
+            .as_ref()
+            .is_none_or(|capture| capture.fault.load(Ordering::Acquire))
             || !self.activate_capture().await
         {
             self.route_work = Some(RouteWork::Reopen {
@@ -622,7 +628,9 @@ impl<'a> Streaming<'a> {
 
     async fn activate_capture(&mut self) -> bool {
         self.drain_capture();
-        self.ports.capture_fault.store(false, Ordering::Release);
+        if let Some(capture) = &self.ports.capture {
+            capture.fault.store(false, Ordering::Release);
+        }
         capture_active(self.ports, true).await.is_ok()
     }
 
@@ -652,7 +660,6 @@ impl<'a> Streaming<'a> {
 
     fn drop_capture(&mut self) {
         self.ports.capture = None;
-        self.ports.resolved = None;
         self.captured_frames = 0;
     }
 
@@ -828,43 +835,47 @@ impl<'a> Streaming<'a> {
     }
 
     async fn send_capture(&mut self) -> Result<()> {
-        let failed = self.ports.capture_fault.swap(false, Ordering::AcqRel);
-        if let Some(capture) = &mut self.ports.capture {
-            for popped in 0..crate::audio::CAPACITY {
-                let Ok(frame) = capture.pop() else { break };
-                if popped == 0 && frame.at.elapsed() > Duration::from_millis(40) {
-                    while capture.pop().is_ok() {}
-                    self.captured_frames = 0;
-                    break;
-                }
-                let Some(encoder) = &mut self.encoder else {
-                    continue;
-                };
-                if failed {
-                    continue;
-                }
-                let at = self.captured_frames * 2;
-                self.captured[at..at + 2].copy_from_slice(&frame.samples);
-                self.captured_frames += 1;
-                if self.captured_frames < FRAME {
-                    continue;
-                }
-                self.captured_frames = 0;
-                let limit = self.c.max_datagram_size().unwrap_or(0);
-                let size = encoder.encode(&self.captured, &mut self.packet, limit)?;
-                let sent = self.sender.send(self.c, &self.packet[..size]).await?;
-                if !sent && self.reduced_at.elapsed() > Duration::from_secs(1) {
-                    encoder.reduce_bitrate()?;
-                    self.reduced_at = Instant::now();
-                } else if sent && self.reduced_at.elapsed() > Duration::from_secs(10) {
-                    encoder.recover_bitrate()?;
-                    self.reduced_at = Instant::now();
-                }
-            }
-        }
-        if !failed {
+        let Some(capture) = &mut self.ports.capture else {
+            return Ok(());
+        };
+        if capture.fault.swap(false, Ordering::AcqRel) {
+            self.lose_capture();
             return Ok(());
         }
+        for popped in 0..crate::audio::CAPACITY {
+            let Ok(frame) = capture.samples.pop() else {
+                break;
+            };
+            if popped == 0 && frame.at.elapsed() > Duration::from_millis(40) {
+                while capture.samples.pop().is_ok() {}
+                self.captured_frames = 0;
+                break;
+            }
+            let Some(encoder) = &mut self.encoder else {
+                continue;
+            };
+            let at = self.captured_frames * 2;
+            self.captured[at..at + 2].copy_from_slice(&frame.samples);
+            self.captured_frames += 1;
+            if self.captured_frames < FRAME {
+                continue;
+            }
+            self.captured_frames = 0;
+            let limit = self.c.max_datagram_size().unwrap_or(0);
+            let size = encoder.encode(&self.captured, &mut self.packet, limit)?;
+            let sent = self.sender.send(self.c, &self.packet[..size]).await?;
+            if !sent && self.reduced_at.elapsed() > Duration::from_secs(1) {
+                encoder.reduce_bitrate()?;
+                self.reduced_at = Instant::now();
+            } else if sent && self.reduced_at.elapsed() > Duration::from_secs(10) {
+                encoder.recover_bitrate()?;
+                self.reduced_at = Instant::now();
+            }
+        }
+        Ok(())
+    }
+
+    fn lose_capture(&mut self) {
         if self.encoder.is_some() {
             warning!(
                 "lost {}; listening waits for it",
@@ -874,7 +885,6 @@ impl<'a> Streaming<'a> {
         self.drop_capture();
         self.lost = true;
         self.recover_capture();
-        Ok(())
     }
 
     /// A capture that failed while listening is tried once more after other
@@ -983,19 +993,28 @@ mod tests {
             mic: litz_core::pcm::channel().0,
             mic_available: Arc::new(AtomicBool::new(true)),
             capture: None,
-            capture_fault: Arc::default(),
             demand: rtrb::RingBuffer::new(8).1,
             wake: litz_core::wake::Wake::try_new()?,
             reset: Arc::default(),
             route: Route::Mirror { name: None },
             label: None,
-            resolved: None,
             outputs: Box::leak(Box::new(tokio::sync::watch::channel(()).0)).subscribe(),
             revision: 0,
             voice: VoiceSettings::default(),
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         })
+    }
+
+    /// A capture of `output` whose audio thread never goes away.
+    fn capture(output: Option<&str>) -> CaptureRoute {
+        let (sender, resolved) = tokio::sync::watch::channel(output.map(str::to_owned));
+        Box::leak(Box::new(sender));
+        CaptureRoute {
+            samples: rtrb::RingBuffer::new(1).1,
+            fault: Arc::default(),
+            resolved,
+        }
     }
 
     async fn phone(mut ports: Ports) -> Result<(quinn::Endpoint, Control)> {
@@ -1169,14 +1188,10 @@ mod tests {
             CaptureOperation::Inventory(reply) => drop(reply.send(Ok(Vec::new()))),
             CaptureOperation::Route(route, reply) => {
                 *opened.lock().unwrap() = Some(route);
-                drop(reply.send(Some(CaptureRoute {
-                    samples: rtrb::RingBuffer::new(1).1,
-                    fault: Arc::default(),
-                    resolved: tokio::sync::watch::channel(Some("headphones".into())).1,
-                })));
+                drop(reply.send(Some(capture(Some("headphones")))));
             }
         }))?;
-        ports.capture = Some(rtrb::RingBuffer::new(1).1);
+        ports.capture = Some(capture(Some("headphones")));
         ports.route = chosen.clone();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
@@ -1198,7 +1213,7 @@ mod tests {
         opened: Arc<std::sync::Mutex<Vec<Route>>>,
     ) -> crate::audio::CommandSender {
         audio_thread(move |operation| match operation {
-            CaptureOperation::Active(_, reply) => drop(reply.send(true)),
+            CaptureOperation::Active(_, reply) => drop(reply.send(present.load(Ordering::Acquire))),
             CaptureOperation::Inventory(reply) => {
                 let endpoints = present.load(Ordering::Acquire).then(|| Endpoint {
                     name: "headphones".into(),
@@ -1215,11 +1230,7 @@ mod tests {
                     }
                     Route::PhoneOnly => None,
                 };
-                drop(reply.send(resolved.map(|resolved| CaptureRoute {
-                    samples: rtrb::RingBuffer::new(1).1,
-                    fault: Arc::default(),
-                    resolved: tokio::sync::watch::channel(Some(resolved)).1,
-                })));
+                drop(reply.send(resolved.map(|resolved| capture(Some(&resolved)))));
             }
         })
     }
@@ -1255,6 +1266,7 @@ mod tests {
         let mut ports = ports(headphones(present.clone(), Arc::clone(&opened)))?;
         let (outputs, changed) = tokio::sync::watch::channel(());
         ports.outputs = changed;
+        ports.capture = Some(capture(Some("headphones")));
         ports.route = headphones_route();
         ports.label = Some("Headphones".into());
         let (_client, mut control) = phone(ports).await?;
@@ -1299,9 +1311,10 @@ mod tests {
         let mut ports = ports(headphones(present.clone(), Arc::clone(&opened)))?;
         let (outputs, changed) = tokio::sync::watch::channel(());
         ports.outputs = changed;
-        let fault = ports.capture_fault.clone();
+        let headphones = capture(Some("headphones"));
+        let fault = headphones.fault.clone();
         let wake = ports.wake.clone();
-        ports.capture = Some(rtrb::RingBuffer::new(1).1);
+        ports.capture = Some(headphones);
         ports.route = headphones_route();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
@@ -1348,9 +1361,10 @@ mod tests {
             }
             CaptureOperation::Route(_, reply) => drop(reply.send(None)),
         }))?;
-        let fault = ports.capture_fault.clone();
+        let headphones = capture(Some("headphones"));
+        let fault = headphones.fault.clone();
         let wake = ports.wake.clone();
-        ports.capture = Some(rtrb::RingBuffer::new(1).1);
+        ports.capture = Some(headphones);
         ports.route = headphones_route();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
@@ -1387,9 +1401,10 @@ mod tests {
     async fn a_followed_output_change_reaches_the_phone_at_once() -> Result<()> {
         let mut ports = ports(answering_audio_thread())?;
         let (output, resolved) = tokio::sync::watch::channel(Some("first".into()));
-        ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Route::Mirror { name: None };
-        ports.resolved = Some(resolved);
+        ports.capture = Some(CaptureRoute {
+            resolved,
+            ..capture(None)
+        });
         let (_client, mut control) = phone(ports).await?;
         control.write(&Record::new(1, Message::GetState {})).await?;
         control.read().await?;
@@ -1413,7 +1428,10 @@ mod tests {
         let chosen = Route::Mirror {
             name: Some("speakers".into()),
         };
-        ports.capture = Some(samples);
+        ports.capture = Some(CaptureRoute {
+            samples,
+            ..capture(Some("speakers"))
+        });
         ports.route = chosen.clone();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {

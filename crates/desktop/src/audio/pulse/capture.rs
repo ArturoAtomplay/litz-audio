@@ -1,5 +1,6 @@
 use super::{MIC_SINK, Result, SPEAKER, Server};
 use crate::audio::{CAPACITY, Captured};
+use crate::server::CaptureRoute;
 use libpulse_binding as pulse;
 use litz_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
 use litz_core::wake::Wake;
@@ -58,14 +59,12 @@ pub struct Capture {
     /// Set while the default output is Litz's own microphone sink, which
     /// would send the phone's voice back to its speaker.
     muted: Rc<Cell<bool>>,
-    failed: Rc<Cell<bool>>,
-    pub samples: Option<rtrb::Consumer<Captured>>,
-    pub fault: Arc<AtomicBool>,
-    pub resolved: tokio::sync::watch::Sender<Option<String>>,
+    fault: Arc<AtomicBool>,
+    resolved: tokio::sync::watch::Sender<Option<String>>,
 }
 
 impl Capture {
-    pub fn open(server: &mut Server, route: &Route, wake: Wake) -> Result<Self> {
+    pub fn open(server: &mut Server, route: &Route, wake: Wake) -> Result<(Self, CaptureRoute)> {
         let (resolved, _) = tokio::sync::watch::channel(None);
         let mut module = None;
         let device = match route {
@@ -108,28 +107,39 @@ impl Capture {
             module,
             follows,
             muted: Rc::default(),
-            failed: Rc::default(),
-            samples: None,
             fault: Arc::default(),
             resolved,
         };
-        let opened = capture.connect(server, &device, wake).and_then(|()| {
+        let opened = capture.connect(server, &device, wake).and_then(|samples| {
             if follows {
                 capture.follow(server.default_sink()?);
             }
-            Ok(())
+            Ok(samples)
         });
-        if let Err(error) = opened {
-            capture.close(server);
-            server.finish();
-            return Err(error);
+        match opened {
+            Ok(samples) => {
+                let route = CaptureRoute {
+                    samples,
+                    fault: capture.fault.clone(),
+                    resolved: capture.resolved.subscribe(),
+                };
+                Ok((capture, route))
+            }
+            Err(error) => {
+                capture.close(server);
+                server.finish();
+                Err(error)
+            }
         }
-        Ok(capture)
     }
 
-    fn connect(&mut self, server: &mut Server, device: &str, wake: Wake) -> Result<()> {
+    fn connect(
+        &mut self,
+        server: &mut Server,
+        device: &str,
+        wake: Wake,
+    ) -> Result<rtrb::Consumer<Captured>> {
         let (mut producer, consumer) = rtrb::RingBuffer::new(CAPACITY);
-        self.samples = Some(consumer);
         let reader = Rc::downgrade(&self.stream);
         let muted = self.muted.clone();
         let fault_wake = wake.clone();
@@ -162,9 +172,7 @@ impl Capture {
             wake.signal();
         })));
         let watched = Rc::downgrade(&self.stream);
-        let failed = self.failed.clone();
         let fault = self.fault.clone();
-        let follows = self.follows;
         stream.set_state_callback(Some(Box::new(move || {
             let Some(stream) = watched.upgrade() else {
                 return;
@@ -176,12 +184,8 @@ impl Capture {
                 stream.get_state(),
                 StreamState::Failed | StreamState::Terminated
             ) {
-                if follows {
-                    failed.set(true);
-                } else {
-                    fault.store(true, Ordering::Release);
-                    fault_wake.signal();
-                }
+                fault.store(true, Ordering::Release);
+                fault_wake.signal();
             }
         })));
         let attr = BufferAttr {
@@ -198,7 +202,8 @@ impl Capture {
         stream.connect_record(Some(device), Some(&attr), flags)?;
         drop(stream);
         let ready = self.stream.clone();
-        server.settle(|| ready.borrow().get_state() == StreamState::Ready)
+        server.settle(|| ready.borrow().get_state() == StreamState::Ready)?;
+        Ok(consumer)
     }
 
     /// Publishes the default output the server has moved this capture to.
@@ -218,10 +223,6 @@ impl Capture {
 
     pub fn is_speaker(&self) -> bool {
         self.module.is_some()
-    }
-
-    pub fn lost(&self) -> bool {
-        self.failed.get()
     }
 
     pub fn set_active(&mut self, server: &mut Server, active: bool) -> Result<()> {

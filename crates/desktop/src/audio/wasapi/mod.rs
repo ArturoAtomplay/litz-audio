@@ -340,8 +340,11 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
         Ports {
             mic,
             mic_available: mic_available.clone(),
-            capture: Some(samples),
-            capture_fault: fault.clone(),
+            capture: (follow || capture.is_some()).then(|| CaptureRoute {
+                samples,
+                fault: fault.clone(),
+                resolved: output,
+            }),
             demand: requests,
             wake: wake.clone(),
             reset: reset.clone(),
@@ -350,7 +353,6 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
                 .clone()
                 .filter(|_| saved.route.as_ref() == Some(&route)),
             route: route.clone(),
-            resolved: Some(output),
             outputs,
             revision: saved.revision,
             voice: saved.voice,

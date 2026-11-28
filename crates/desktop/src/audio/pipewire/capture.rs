@@ -15,6 +15,7 @@ use std::{
 use litz_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
 
 use crate::audio::{CAPACITY, Captured};
+use crate::server::CaptureRoute;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -25,9 +26,7 @@ pub struct Capture {
     _listener: pw::stream::StreamListener<rtrb::Producer<Captured>>,
     _registry: pw::registry::RegistryRc,
     pub stream: pw::stream::StreamRc,
-    pub samples: Option<rtrb::Consumer<Captured>>,
-    pub fault: Arc<AtomicBool>,
-    pub resolved: tokio::sync::watch::Sender<Option<String>>,
+    _resolved: tokio::sync::watch::Sender<Option<String>>,
 }
 impl Drop for Capture {
     fn drop(&mut self) {
@@ -161,7 +160,7 @@ pub fn open(
     mainloop: &pw::main_loop::MainLoopRc,
     route: &Route,
     wake: litz_core::wake::Wake,
-) -> Result<Capture> {
+) -> Result<(Capture, CaptureRoute)> {
     let registry = core.get_registry_rc()?;
     let devices = Rc::new(RefCell::new(Devices::default()));
     let metadata = Rc::new(RefCell::new(Vec::new()));
@@ -374,14 +373,18 @@ pub fn open(
     }
     stream.connect(spa::utils::Direction::Input, None, flags, &mut [pod])?;
     let metadata = std::mem::take(&mut *metadata.borrow_mut());
-    Ok(Capture {
+    let route = CaptureRoute {
+        samples: consumer,
+        fault,
+        resolved: resolved.subscribe(),
+    };
+    let capture = Capture {
         _registry: registry,
         _registry_listener: registry_listener,
         _metadata: metadata,
         _listener: listener,
         stream,
-        samples: Some(consumer),
-        fault,
-        resolved,
-    })
+        _resolved: resolved,
+    };
+    Ok((capture, route))
 }

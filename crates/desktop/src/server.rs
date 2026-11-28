@@ -55,16 +55,14 @@ pub type CaptureCommand = (CaptureOperation, tokio::sync::OwnedSemaphorePermit);
 pub struct Ports {
     pub mic: PcmProducer,
     pub mic_available: Arc<AtomicBool>,
-    pub capture: Option<rtrb::Consumer<crate::audio::Captured>>,
-    pub capture_fault: Arc<AtomicBool>,
+    /// `None` while the chosen output is gone.
+    pub capture: Option<CaptureRoute>,
     pub demand: rtrb::Consumer<Demand>,
     pub wake: Wake,
     pub reset: Arc<AtomicBool>,
-    /// The output the person chose. While it is gone, `capture` is `None`.
     pub route: Route,
     /// The chosen output's label, to name it while it is gone.
     pub label: Option<String>,
-    pub resolved: Option<Resolved>,
     /// Marked changed whenever an output appears or goes away.
     pub outputs: tokio::sync::watch::Receiver<()>,
     pub revision: u64,
@@ -74,7 +72,9 @@ pub struct Ports {
 }
 impl Ports {
     pub fn output(&self) -> Option<String> {
-        self.resolved.as_ref().and_then(|r| r.borrow().clone())
+        self.capture
+            .as_ref()
+            .and_then(|capture| capture.resolved.borrow().clone())
     }
 }
 pub struct Network {
@@ -610,9 +610,7 @@ pub fn open_capture(ports: &Ports, route: Route) -> Pending<Option<CaptureRoute>
 }
 
 pub fn install_capture(ports: &mut Ports, route: Route, next: CaptureRoute) {
-    ports.capture = Some(next.samples);
-    ports.capture_fault = next.fault;
-    ports.resolved = Some(next.resolved);
+    ports.capture = Some(next);
     ports.route = route;
 }
 
@@ -630,13 +628,11 @@ mod tests {
             mic: litz_core::pcm::channel().0,
             mic_available: Arc::default(),
             capture: None,
-            capture_fault: Arc::default(),
             demand: rtrb::RingBuffer::new(1).1,
             wake: Wake::try_new()?,
             reset: Arc::default(),
             route: Route::Mirror { name: None },
             label: None,
-            resolved: None,
             outputs: Box::leak(Box::new(tokio::sync::watch::channel(()).0)).subscribe(),
             revision: 0,
             voice: VoiceSettings::default(),

@@ -1,6 +1,6 @@
 use super::mic::{Backoff, Control, render};
 use crate::log::warning;
-use crate::server::{CaptureCommand, CaptureOperation, CaptureRoute, Demand, Ports};
+use crate::server::{CaptureCommand, CaptureOperation, Demand, Ports};
 use libpulse_binding as pulse;
 use litz_core::{pcm, protocol::Route, wake::Wake};
 use pulse::context::{Context, FlagSet as ContextFlags, State as ContextState};
@@ -447,13 +447,10 @@ fn serve_connected(
             | pulse::context::subscribe::InterestMaskSet::SINK,
         |_| {},
     );
-    let mut capture = match Capture::open(server, &route, wake.clone()) {
-        Ok(capture) => Some(capture),
-        Err(error) => {
-            warning!("capture route unavailable: {error}");
-            None
-        }
-    };
+    let (mut capture, opened) = Capture::open(server, &route, wake.clone())
+        .inspect_err(|error| warning!("capture route unavailable: {error}"))
+        .ok()
+        .unzip();
     let commands_wake = Wake::try_new()?;
     let (queue, commands) = mpsc::channel();
     let drained = commands_wake.clone();
@@ -465,11 +462,7 @@ fn serve_connected(
     let ports = Ports {
         mic: producer,
         mic_available: Arc::new(AtomicBool::new(true)),
-        capture: capture.as_mut().and_then(|c| c.samples.take()),
-        capture_fault: capture
-            .as_ref()
-            .map(|c| c.fault.clone())
-            .unwrap_or_default(),
+        capture: opened,
         demand: demand_rx,
         wake: wake.clone(),
         reset: control.reset.clone(),
@@ -478,7 +471,6 @@ fn serve_connected(
             .clone()
             .filter(|_| saved.route.as_ref() == Some(&route)),
         route: route.clone(),
-        resolved: capture.as_ref().map(|c| c.resolved.subscribe()),
         outputs,
         revision: saved.revision,
         voice: saved.voice,
@@ -497,9 +489,6 @@ fn serve_connected(
             }
             if !microphone.alive() {
                 return Err("PulseAudio closed the virtual microphone".into());
-            }
-            if capture.as_ref().is_some_and(|c| c.lost()) {
-                return Err("PulseAudio closed the capture stream".into());
             }
             if changed.replace(false)
                 && let Some(c) = &capture
@@ -549,16 +538,11 @@ fn handle(
                 server.finish();
             }
             let opened = match Capture::open(server, &route, wake.clone()) {
-                Ok(mut next) => {
-                    let result = CaptureRoute {
-                        samples: next.samples.take().expect("fresh capture"),
-                        fault: next.fault.clone(),
-                        resolved: next.resolved.subscribe(),
-                    };
+                Ok((next, opened)) => {
                     if let Some(old) = capture.replace(next) {
                         old.close(server);
                     }
-                    Some(result)
+                    Some(opened)
                 }
                 Err(error) => {
                     warning!("capture route unavailable: {error}");

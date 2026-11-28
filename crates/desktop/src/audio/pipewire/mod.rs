@@ -84,15 +84,10 @@ fn serve(
     let (producer, consumer) = pcm::channel();
     let control = Arc::new(Control::default());
     let wake = litz_core::wake::Wake::try_new()?;
-    let mut capture = super::capture::open(&core, mainloop, route, wake.clone())
+    let (capture, opened) = super::capture::open(&core, mainloop, route, wake.clone())
         .inspect_err(|error| warning!("capture route unavailable: {error}"))
-        .ok();
-    let samples = capture.as_mut().and_then(|c| c.samples.take());
-    let capture_fault = capture
-        .as_ref()
-        .map(|c| c.fault.clone())
-        .unwrap_or_default();
-    let resolved = capture.as_ref().map(|c| c.resolved.subscribe());
+        .ok()
+        .unzip();
     let route_core = core.clone();
     let route_loop = mainloop.clone();
     let capture = std::cell::RefCell::new(capture);
@@ -117,14 +112,9 @@ fn serve(
                     super::capture::open(&route_core, &route_loop, &route, route_wake.clone())
                         .inspect_err(|error| warning!("capture route unavailable: {error}"))
                         .ok()
-                        .map(|mut next| {
-                            let result = crate::server::CaptureRoute {
-                                samples: next.samples.take().unwrap(),
-                                fault: next.fault.clone(),
-                                resolved: next.resolved.subscribe(),
-                            };
+                        .map(|(next, opened)| {
                             *capture.borrow_mut() = Some(next);
-                            result
+                            opened
                         });
                 let _ = response.send(result);
             }
@@ -135,8 +125,7 @@ fn serve(
     let ports = crate::server::Ports {
         mic: producer,
         mic_available: Arc::new(AtomicBool::new(true)),
-        capture: samples,
-        capture_fault,
+        capture: opened,
         demand: demand_rx,
         wake: wake.clone(),
         reset: control.reset.clone(),
@@ -145,7 +134,6 @@ fn serve(
             .clone()
             .filter(|_| saved.route.as_ref() == Some(route)),
         route: route.clone(),
-        resolved,
         outputs,
         revision: saved.revision,
         voice: saved.voice,
