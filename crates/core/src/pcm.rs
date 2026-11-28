@@ -13,14 +13,10 @@ pub fn channel() -> (PcmProducer, PcmConsumer) {
 
 impl PcmProducer {
     pub fn push(&mut self, samples: &[f32]) -> usize {
-        let mut written = 0;
-        for &sample in samples {
-            if self.0.push(sample).is_err() {
-                break;
-            }
-            written += 1;
-        }
-        written
+        let count = samples.len().min(self.0.slots());
+        self.0
+            .write_chunk_uninit(count)
+            .map_or(0, |chunk| chunk.fill_from_iter(samples.iter().copied()))
     }
 
     pub fn free_samples(&self) -> usize {
@@ -38,26 +34,27 @@ impl PcmConsumer {
             bytes.fill(0);
             return 0;
         }
-        let mut read = 0;
-        let (chunks, remainder) = bytes.as_chunks_mut::<4>();
-        for chunk in chunks {
-            let sample = match self.0.pop() {
-                Ok(sample) => {
-                    read += 1;
-                    sample
-                }
-                Err(_) => 0.0,
-            };
-            chunk.copy_from_slice(&sample.to_ne_bytes());
+        let (frames, remainder) = bytes.as_chunks_mut::<4>();
+        let count = frames.len().min(self.0.slots());
+        let Ok(queued) = self.0.read_chunk(count) else {
+            bytes.fill(0);
+            return 0;
+        };
+        let (first, second) = queued.as_slices();
+        let (filled, silent) = frames.split_at_mut(count);
+        for (frame, sample) in filled.iter_mut().zip(first.iter().chain(second)) {
+            *frame = sample.to_ne_bytes();
         }
+        queued.commit_all();
+        silent.as_flattened_mut().fill(0);
         remainder.fill(0);
-        read
+        count
     }
 
     /// Discard currently queued samples. Call from the audio callback after a reset.
     pub fn clear(&mut self) {
-        for _ in 0..self.0.slots() {
-            let _ = self.0.pop();
+        if let Ok(queued) = self.0.read_chunk(self.0.slots()) {
+            queued.commit_all();
         }
     }
 }
