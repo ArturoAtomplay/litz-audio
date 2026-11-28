@@ -1,6 +1,8 @@
-use super::capture::{self, Capture, Result};
+mod capture;
+
 use crate::log::{error, warning};
 use crate::server::{CaptureCommand, CaptureOperation, CaptureRoute, Demand, Ports};
+use capture::{Capture, Result};
 use litz_core::wake::Wake;
 use litz_core::{pcm, protocol::Route};
 use std::{

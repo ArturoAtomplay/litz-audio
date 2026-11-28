@@ -1,10 +1,4 @@
 #[cfg(target_os = "linux")]
-#[path = "pipewire/capture.rs"]
-pub mod capture;
-#[cfg(windows)]
-#[path = "wasapi/capture.rs"]
-pub mod capture;
-#[cfg(target_os = "linux")]
 mod mic;
 #[cfg(target_os = "linux")]
 pub mod pipewire;

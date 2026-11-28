@@ -1,17 +1,21 @@
+mod capture;
+
 use super::mic::{Backoff, Control, render};
 use crate::log::{debug, error, warning};
-use litz_core::pcm;
+use crate::server::{CaptureCommand, CaptureOperation, Demand, Ports};
+use litz_core::pcm::{self, PcmConsumer};
 use litz_core::protocol::Route;
+use litz_core::wake::Wake;
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
 use spa::param::audio::{AudioFormat, AudioInfoRaw};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -35,7 +39,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
         .add_signal_local(pw::loop_::Signal::INT, on_signal());
     let mut backoff = Backoff::default();
     while !stopped.get() {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let served = serve(claim, &mainloop, &stopped, tone, route.as_ref());
         if stopped.get() {
             return served;
@@ -48,8 +52,10 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
         }
         let delay = backoff.next();
         warning!("recreating PipeWire source in {} ms", delay.as_millis());
-        let loop_clone = mainloop.clone();
-        let timer = mainloop.loop_().add_timer(move |_| loop_clone.quit());
+        let timer = mainloop.loop_().add_timer({
+            let mainloop = mainloop.clone();
+            move |_| mainloop.quit()
+        });
         timer.update_timer(Some(delay), None).into_result()?;
         mainloop.run();
     }
@@ -64,77 +70,50 @@ fn serve(
     route: Option<&Route>,
 ) -> Result<()> {
     let saved = crate::settings::load()?;
-    let default_route = Route::Mirror { name: None };
-    let route = route.or(saved.route.as_ref()).unwrap_or(&default_route);
+    let route = route
+        .or(saved.route.as_ref())
+        .cloned()
+        .unwrap_or(Route::Mirror { name: None });
     let context = pw::context::ContextRc::new(mainloop, None)?;
     let core = context.connect_rc(None)?;
-    let loop_clone = mainloop.clone();
     let _core_listener = core
         .add_listener_local()
-        .error(move |id, _, res, message| {
-            // Route replacement can leave queued commands for a node the
-            // server has already removed (ENOENT). That is not a lost core.
-            if core_failure_requires_restart(id, res) {
-                error!("PipeWire core error {res}: {message}");
-                loop_clone.quit();
+        .error({
+            let mainloop = mainloop.clone();
+            move |id, _, res, message| {
+                // Route replacement can leave queued commands for a node the
+                // server has already removed (ENOENT). That is not a lost core.
+                if core_failure_requires_restart(id, res) {
+                    error!("PipeWire core error {res}: {message}");
+                    mainloop.quit();
+                }
             }
         })
         .register();
-
-    let (producer, consumer) = pcm::channel();
-    let control = Arc::new(Control::default());
-    let wake = litz_core::wake::Wake::try_new()?;
-    let (capture, opened) = super::capture::open(&core, mainloop, route, wake.clone())
+    let graph = Rc::new(capture::Graph::new(&core, mainloop)?);
+    let wake = Wake::try_new()?;
+    let (capture, opened) = capture::open(&core, &graph, &route, wake.clone())
         .inspect_err(|error| warning!("capture route unavailable: {error}"))
         .ok()
         .unzip();
-    let route_core = core.clone();
-    let route_loop = mainloop.clone();
-    let capture = std::cell::RefCell::new(capture);
-    let route_wake = wake.clone();
-    let (commands, command_receiver) = pw::channel::channel::<crate::server::CaptureCommand>();
-    let _commands = command_receiver.attach(mainloop.loop_(), move |(operation, _permit)| {
-        use crate::server::CaptureOperation;
-        match operation {
-            CaptureOperation::Active(active, response) => {
-                let applied = capture
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|c| c.stream.set_active(active).is_ok());
-                let _ = response.send(applied);
-            }
-            CaptureOperation::Inventory(response) => {
-                let listed = super::capture::inventory(&route_core, &route_loop);
-                let _ = response.send(listed.map_err(|e| e.to_string()));
-            }
-            CaptureOperation::Route(route, response) => {
-                let result =
-                    super::capture::open(&route_core, &route_loop, &route, route_wake.clone())
-                        .inspect_err(|error| warning!("capture route unavailable: {error}"))
-                        .ok()
-                        .map(|(next, opened)| {
-                            *capture.borrow_mut() = Some(next);
-                            opened
-                        });
-                let _ = response.send(result);
-            }
-        }
-    });
-    let (_outputs, outputs) = super::capture::watch_outputs(&core)?;
-    let (mut demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
-    let ports = crate::server::Ports {
+    let (commands, operations) = pw::channel::channel::<CaptureCommand>();
+    let _commands = operations.attach(
+        mainloop.loop_(),
+        answer(core.clone(), graph.clone(), capture, wake.clone()),
+    );
+    let (producer, consumer) = pcm::channel();
+    let control = Arc::new(Control::default());
+    let (demand, demands) = rtrb::RingBuffer::new(8);
+    let ports = Ports {
         mic: producer,
         mic_available: Arc::new(AtomicBool::new(true)),
         capture: opened,
-        demand: demand_rx,
+        demand: demands,
         wake: wake.clone(),
         reset: control.reset.clone(),
-        label: saved
-            .label
-            .clone()
-            .filter(|_| saved.route.as_ref() == Some(route)),
-        route: route.clone(),
-        outputs,
+        label: saved.label.filter(|_| saved.route.as_ref() == Some(&route)),
+        route,
+        outputs: graph.changes(),
         revision: saved.revision,
         voice: saved.voice,
         commands: crate::audio::CommandSender::PipeWire(commands),
@@ -158,136 +137,218 @@ fn serve(
         (None, Some(crate::server::start(claim, ports, failed)?))
     };
     #[cfg(feature = "test-tone")]
-    let fixture_control = fixture.as_ref().map(|fixture| fixture.control());
-    #[cfg(not(feature = "test-tone"))]
-    let network = {
-        let _ = tone;
-        Some(crate::server::start(claim, ports, failed)?)
+    let streaming = fixture.as_ref().map(super::tone::Fixture::control);
+    #[cfg(feature = "test-tone")]
+    let on_streaming = move |on| {
+        if let Some(streaming) = &streaming {
+            streaming.set_streaming(on);
+        }
     };
-
-    let stream = pw::stream::StreamBox::new(
+    #[cfg(not(feature = "test-tone"))]
+    let (network, on_streaming) = {
+        let _ = tone;
+        (Some(crate::server::start(claim, ports, failed)?), |_| {})
+    };
+    let microphone = Microphone::open(
         &core,
-        "Litz Microphone",
-        properties! {
-            "node.name" => "litz.microphone",
-            "node.description" => "Litz Microphone",
-            "media.class" => "Audio/Source",
-            "media.type" => "Audio",
-            "media.category" => "Capture",
-            "media.role" => "Communication",
-            "node.virtual" => "true",
-            "audio.channels" => "1",
-            "audio.position" => "[ MONO ]",
-            "node.latency" => "512/48000",
-            "node.always-process" => "false",
-            "node.pause-on-idle" => "true",
-        },
+        mainloop,
+        &control,
+        consumer,
+        demand,
+        wake,
+        on_streaming,
     )?;
+    mainloop.run();
+    drop(microphone);
+    control.report();
+    network.map_or(Ok(()), crate::server::Network::finish)
+}
 
-    let loop_clone = mainloop.clone();
-    let state_control = control.clone();
-    let format_control = control.clone();
-    let format_loop = mainloop.clone();
-    let _control_listener = stream
-        .add_local_listener_with_user_data(())
-        .state_changed(move |_, _, old, new| {
-            debug!("stream {old:?} -> {new:?}");
-            if !matches!(new, pw::stream::StreamState::Streaming) {
-                state_control.reset.store(true, Ordering::Release);
-            }
-            #[cfg(feature = "test-tone")]
-            if let Some(fixture_control) = &fixture_control {
-                fixture_control.set_streaming(matches!(new, pw::stream::StreamState::Streaming));
-            }
-            if matches!(
-                new,
-                pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected
-            ) {
-                loop_clone.quit();
-            }
-        })
-        .param_changed(move |_, _, id, param| {
-            if id != spa::param::ParamType::Format.as_raw() {
-                return;
-            }
-            let valid = param.is_some_and(|pod| {
-                let mut info = AudioInfoRaw::new();
-                spa::param::format_utils::parse_format(pod).is_ok_and(|(kind, subtype)| {
-                    kind == spa::param::format::MediaType::Audio
-                        && subtype == spa::param::format::MediaSubtype::Raw
-                }) && info.parse(pod).is_ok()
-                    && info.format() == AudioFormat::F32LE
-                    && info.rate() == pcm::RATE
-                    && info.channels() == 1
-            });
-            format_control.format_ready.store(valid, Ordering::Release);
-            format_control.reset.store(true, Ordering::Release);
-            if param.is_some() && !valid {
-                warning!("rejected unexpected stream format");
-                format_loop.quit();
-            }
-        })
-        .register()?;
+/// Answers the network side's capture commands on the PipeWire thread.
+fn answer(
+    core: pw::core::CoreRc,
+    graph: Rc<capture::Graph>,
+    capture: Option<capture::Capture>,
+    wake: Wake,
+) -> impl Fn(CaptureCommand) {
+    let capture = RefCell::new(capture);
+    move |(operation, _permit)| match operation {
+        CaptureOperation::Active(active, reply) => {
+            let applied = capture
+                .borrow()
+                .as_ref()
+                .is_some_and(|capture| capture.stream.set_active(active).is_ok());
+            let _ = reply.send(applied);
+        }
+        CaptureOperation::Inventory(reply) => {
+            let _ = reply.send(Ok(graph.endpoints()));
+        }
+        CaptureOperation::Route(route, reply) => {
+            let opened = capture::open(&core, &graph, &route, wake.clone())
+                .inspect_err(|error| warning!("capture route unavailable: {error}"))
+                .ok()
+                .map(|(next, opened)| {
+                    capture.replace(Some(next));
+                    opened
+                });
+            let _ = reply.send(opened);
+        }
+    }
+}
 
-    let rt_control = control.clone();
-    let _process_listener = stream
-        .add_local_listener_with_user_data(consumer)
-        .process(move |stream, consumer| {
-            let Some(mut buffer) = stream.dequeue_buffer() else {
-                return;
-            };
-            let requested = buffer.requested();
-            let Some(data) = buffer.datas_mut().first_mut() else {
-                return;
-            };
-            let reset = rt_control.reset.load(Ordering::Acquire);
-            let size = if let Some(bytes) = data.data() {
-                render(consumer, &rt_control, bytes, requested)
-            } else {
-                0
-            };
-            let chunk = data.chunk_mut();
-            *chunk.offset_mut() = 0;
-            *chunk.stride_mut() = size_of::<f32>() as i32;
-            *chunk.size_mut() = size as u32;
-            let _ = demand_tx.push(crate::server::Demand {
-                frames: size / 4,
-                at: std::time::Instant::now(),
-                reset,
-            });
-            wake.signal();
-        })
-        .register()?;
+/// The virtual source recording apps see, fed from the phone's audio.
+struct Microphone<'c> {
+    // Listeners must be dropped before the stream they were registered on.
+    _state: pw::stream::StreamListener<()>,
+    _process: pw::stream::StreamListener<PcmConsumer>,
+    stream: pw::stream::StreamBox<'c>,
+}
 
+impl Drop for Microphone<'_> {
+    fn drop(&mut self) {
+        let _ = self.stream.disconnect();
+    }
+}
+
+impl<'c> Microphone<'c> {
+    fn open(
+        core: &'c pw::core::CoreRc,
+        mainloop: &pw::main_loop::MainLoopRc,
+        control: &Arc<Control>,
+        consumer: PcmConsumer,
+        mut demand: rtrb::Producer<Demand>,
+        wake: Wake,
+        on_streaming: impl Fn(bool) + 'static,
+    ) -> Result<Self> {
+        let stream = pw::stream::StreamBox::new(
+            core,
+            "Litz Microphone",
+            properties! {
+                "node.name" => "litz.microphone",
+                "node.description" => "Litz Microphone",
+                "media.class" => "Audio/Source",
+                "media.type" => "Audio",
+                "media.category" => "Capture",
+                "media.role" => "Communication",
+                "node.virtual" => "true",
+                "audio.channels" => "1",
+                "audio.position" => "[ MONO ]",
+                "node.latency" => "512/48000",
+                "node.always-process" => "false",
+                "node.pause-on-idle" => "true",
+            },
+        )?;
+        let state = stream
+            .add_local_listener_with_user_data(())
+            .state_changed({
+                let (control, mainloop) = (control.clone(), mainloop.clone());
+                move |_, _, old, new| {
+                    debug!("stream {old:?} -> {new:?}");
+                    let streaming = matches!(new, pw::stream::StreamState::Streaming);
+                    if !streaming {
+                        control.reset.store(true, Ordering::Release);
+                    }
+                    on_streaming(streaming);
+                    if matches!(
+                        new,
+                        pw::stream::StreamState::Error(_) | pw::stream::StreamState::Unconnected
+                    ) {
+                        mainloop.quit();
+                    }
+                }
+            })
+            .param_changed({
+                let (control, mainloop) = (control.clone(), mainloop.clone());
+                move |_, _, id, param| {
+                    if id != spa::param::ParamType::Format.as_raw() {
+                        return;
+                    }
+                    let valid = param.is_some_and(|pod| accepts(pod, 1));
+                    control.format_ready.store(valid, Ordering::Release);
+                    control.reset.store(true, Ordering::Release);
+                    if param.is_some() && !valid {
+                        warning!("rejected unexpected stream format");
+                        mainloop.quit();
+                    }
+                }
+            })
+            .register()?;
+        let control = control.clone();
+        let process = stream
+            .add_local_listener_with_user_data(consumer)
+            .process(move |stream, consumer| {
+                let Some(mut buffer) = stream.dequeue_buffer() else {
+                    return;
+                };
+                let requested = buffer.requested();
+                let Some(data) = buffer.datas_mut().first_mut() else {
+                    return;
+                };
+                let reset = control.reset.load(Ordering::Acquire);
+                let size = data
+                    .data()
+                    .map_or(0, |bytes| render(consumer, &control, bytes, requested));
+                let chunk = data.chunk_mut();
+                *chunk.offset_mut() = 0;
+                *chunk.stride_mut() = size_of::<f32>() as i32;
+                *chunk.size_mut() = size as u32;
+                let _ = demand.push(Demand {
+                    frames: size / size_of::<f32>(),
+                    at: Instant::now(),
+                    reset,
+                });
+                wake.signal();
+            })
+            .register()?;
+        let format = format(&[spa::sys::SPA_AUDIO_CHANNEL_MONO])?;
+        let pod = spa::pod::Pod::from_bytes(&format).ok_or("format pod")?;
+        stream.connect(
+            spa::utils::Direction::Output,
+            None,
+            pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
+            &mut [pod],
+        )?;
+        Ok(Self {
+            _state: state,
+            _process: process,
+            stream,
+        })
+    }
+}
+
+/// The one format Litz streams: 32-bit float at the protocol rate, with one
+/// channel per entry of `positions`.
+fn format(positions: &[u32]) -> Result<Vec<u8>> {
     let mut info = AudioInfoRaw::new();
     info.set_format(AudioFormat::F32LE);
     info.set_rate(pcm::RATE);
-    info.set_channels(1);
-    let mut positions = [0; spa::param::audio::MAX_CHANNELS];
-    positions[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO;
-    info.set_position(positions);
-    let bytes = spa::pod::serialize::PodSerializer::serialize(
+    info.set_channels(u32::try_from(positions.len())?);
+    let mut all = [0; spa::param::audio::MAX_CHANNELS];
+    all.get_mut(..positions.len())
+        .ok_or("too many channels")?
+        .copy_from_slice(positions);
+    info.set_position(all);
+    let (bytes, _) = spa::pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(Vec::new()),
         &spa::pod::Value::Object(spa::pod::Object {
             type_: spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
             id: spa::param::ParamType::EnumFormat.as_raw(),
             properties: info.into(),
         }),
-    )?
-    .0
-    .into_inner();
-    let pod = spa::pod::Pod::from_bytes(&bytes).ok_or("invalid format pod")?;
-    stream.connect(
-        spa::utils::Direction::Output,
-        None,
-        pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
-        &mut [pod],
     )?;
-    mainloop.run();
-    let _ = stream.disconnect();
-    control.report();
-    network.map_or(Ok(()), crate::server::Network::finish)?;
-    Ok(())
+    Ok(bytes.into_inner())
+}
+
+/// Whether the server settled on the format `format` offered.
+fn accepts(pod: &spa::pod::Pod, channels: u32) -> bool {
+    let mut info = AudioInfoRaw::new();
+    spa::param::format_utils::parse_format(pod).is_ok_and(|(kind, subtype)| {
+        kind == spa::param::format::MediaType::Audio
+            && subtype == spa::param::format::MediaSubtype::Raw
+    }) && info.parse(pod).is_ok()
+        && info.format() == AudioFormat::F32LE
+        && info.rate() == pcm::RATE
+        && info.channels() == channels
 }
 
 fn core_failure_requires_restart(id: u32, result: i32) -> bool {
