@@ -384,6 +384,7 @@ mod tests {
     use super::*;
     use litz_core::media::codec::Encoder;
     use litz_core::protocol::{Config, FRAME, Header, Stream};
+    use std::num::NonZeroU32;
 
     fn render(bridge: &mut Bridge, out: &mut [f32]) {
         // SAFETY: the live bridge has exclusive callback access; out holds stereo frames.
@@ -402,7 +403,7 @@ mod tests {
         bridge.active.store(true, Ordering::Release);
         let config = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         let mut encoder = Encoder::try_new(config).unwrap();
         ends.installs
@@ -455,7 +456,7 @@ mod tests {
         }
         let config = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         let mut encoder = Encoder::try_new(config).unwrap();
         ends.installs

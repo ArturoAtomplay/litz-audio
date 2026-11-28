@@ -22,7 +22,7 @@ impl Encoder {
     pub fn try_new(config: Config) -> Result<Self, opus::Error> {
         // CELT-only: these bitrates never select SILK, and the other
         // applications add 4 ms of encoder lookahead for mode switching.
-        let bitrate = config.stream.bitrates().0;
+        let bitrate = config.stream.max_bitrate();
         let mut encoder = opus::Encoder::new(RATE, channels(config.stream), Application::LowDelay)?;
         encoder.set_bitrate(Bitrate::Bits(bitrate))?;
         encoder.set_vbr(true)?;
@@ -53,11 +53,11 @@ impl Encoder {
         Ok(())
     }
     fn reduce_bitrate(&mut self) -> Result<(), opus::Error> {
-        self.bitrate = (self.bitrate * 4 / 5).max(self.config.stream.bitrates().1);
+        self.bitrate = (self.bitrate * 4 / 5).max(self.config.stream.min_bitrate());
         self.encoder.set_bitrate(Bitrate::Bits(self.bitrate))
     }
     fn recover_bitrate(&mut self) -> Result<(), opus::Error> {
-        self.bitrate = (self.bitrate * 5 / 4).min(self.config.stream.bitrates().0);
+        self.bitrate = (self.bitrate * 5 / 4).min(self.config.stream.max_bitrate());
         self.encoder.set_bitrate(Bitrate::Bits(self.bitrate))
     }
     pub fn encode(
@@ -125,10 +125,15 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU32;
     #[test]
     fn congestion_bitrate_recovers_to_original_ceiling() {
         for stream in Stream::ALL {
-            let mut encoder = Encoder::try_new(Config { stream, epoch: 1 }).unwrap();
+            let mut encoder = Encoder::try_new(Config {
+                stream,
+                epoch: NonZeroU32::MIN,
+            })
+            .unwrap();
             let original = encoder.bitrate;
             for _ in 0..8 {
                 encoder.reduce_bitrate().unwrap();
@@ -143,7 +148,10 @@ mod tests {
     #[test]
     fn balanced_packet_bounds() {
         for stream in Stream::ALL {
-            let config = Config { stream, epoch: 1 };
+            let config = Config {
+                stream,
+                epoch: NonZeroU32::MIN,
+            };
             let mut encoder = Encoder::try_new(config).unwrap();
             let mut decoder = Decoder::try_new(config).unwrap();
             let pcm = [0.1; FRAME * 2];
@@ -175,7 +183,7 @@ mod tests {
         fn opus_encode_decode_proptest(
             samples in prop::collection::vec(-1.0f32..1.0f32, FRAME)
         ) {
-            let config = Config { stream: Stream::Mic, epoch: 1 };
+            let config = Config { stream: Stream::Mic, epoch: NonZeroU32::MIN };
             let mut encoder = Encoder::try_new(config).unwrap();
             let mut decoder = Decoder::try_new(config).unwrap();
             let mut packet = [0u8; MAX_DATAGRAM];

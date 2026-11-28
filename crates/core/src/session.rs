@@ -1,6 +1,7 @@
 use crate::protocol::{Code, Config, Fingerprint, Stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::num::NonZeroU32;
 
 pub fn fingerprint(bytes: &[u8]) -> Fingerprint {
     Fingerprint(Sha256::digest(bytes).into())
@@ -115,7 +116,7 @@ impl Trust {
 pub struct Session {
     pub running: [Option<Config>; 2],
     pub revision: u64,
-    epochs: [u32; 2],
+    epochs: [Option<NonZeroU32>; 2],
 }
 
 impl Session {
@@ -127,11 +128,9 @@ impl Session {
     }
 
     pub fn validate_start(&self, config: Config) -> Result<(), Code> {
-        if !config.valid() {
-            return Err(Code::Invalid);
-        }
-        let previous = self.epochs[config.index()];
-        if previous != 0 && config.epoch.wrapping_sub(previous) as i32 <= 0 {
+        if let Some(previous) = self.epochs[config.index()]
+            && config.epoch.get().wrapping_sub(previous.get()) as i32 <= 0
+        {
             return Err(Code::Invalid);
         }
         Ok(())
@@ -139,7 +138,7 @@ impl Session {
 
     pub fn start(&mut self, config: Config) -> Result<(), Code> {
         self.validate_start(config)?;
-        self.epochs[config.index()] = config.epoch;
+        self.epochs[config.index()] = Some(config.epoch);
         self.running[config.index()] = Some(config);
         Ok(())
     }
@@ -222,19 +221,18 @@ mod pairing_tests {
     fn session_epochs_only_move_forward() {
         let mic = |epoch| Config {
             stream: Stream::Mic,
-            epoch,
+            epoch: NonZeroU32::new(epoch).unwrap(),
         };
         let mut session = Session::new(42);
         session.start(mic(10)).unwrap();
         session
             .start(Config {
                 stream: Stream::Playback,
-                epoch: 1,
+                epoch: NonZeroU32::MIN,
             })
             .unwrap();
         assert_eq!(session.running[0], Some(mic(10)));
         assert_eq!(session.start(mic(10)), Err(Code::Invalid));
-        assert_eq!(session.start(mic(0)), Err(Code::Invalid));
         session.stop(Stream::Mic);
         session.stop(Stream::Mic);
         assert_eq!(session.start(mic(9)), Err(Code::Invalid));

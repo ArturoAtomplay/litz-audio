@@ -8,6 +8,7 @@ use litz_core::{
     transport::{self, Control, Result},
 };
 use std::{
+    num::NonZeroU32,
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -87,11 +88,11 @@ async fn secure_duplex_pairing_pinning_and_busy() -> Result<()> {
 }
 const MIC: Config = Config {
     stream: Stream::Mic,
-    epoch: 1,
+    epoch: NonZeroU32::MIN,
 };
 const PLAYBACK: Config = Config {
     stream: Stream::Playback,
-    epoch: 1,
+    epoch: NonZeroU32::MIN,
 };
 
 /// Ends a connection with `code`, after the phone has read it.

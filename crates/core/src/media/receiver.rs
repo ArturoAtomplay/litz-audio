@@ -70,9 +70,6 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn try_new(config: Config) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        if !config.valid() {
-            return Err("invalid config".into());
-        }
         let params = SincInterpolationParameters::new(128, WindowFunction::BlackmanHarris2)
             .oversampling_factor(256)
             .interpolation(SincInterpolationType::Linear);
@@ -366,13 +363,14 @@ mod tests {
     use super::*;
     use crate::media::codec::Encoder;
     use crate::protocol::Stream;
+    use std::num::NonZeroU32;
 
     /// Streams stereo packets into device callbacks of `quantum` frames.
     /// `delay(seq)` is extra network delay; `None` drops the packet.
     fn run(seconds: f64, quantum: usize, ppm: f64, delay: impl Fn(u32) -> Option<f64>) -> Receiver {
         let config = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         let mut encoder = Encoder::try_new(config).unwrap();
         let mut receiver = Receiver::try_new(config).unwrap();
@@ -480,7 +478,7 @@ mod tests {
     fn starvation_is_silence_not_endless_plc() {
         let config = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         let mut packet = [0; MAX_DATAGRAM];
         let size = Encoder::try_new(config)

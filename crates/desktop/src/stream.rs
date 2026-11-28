@@ -568,9 +568,6 @@ impl<'a> Streaming<'a> {
     /// Returns `None` when the reply is sent later, after the voice worker is ready.
     async fn start(&mut self, request_id: u32, config: Config) -> Result<Option<Message>> {
         let error = |code| Ok(Some(Message::Error { code }));
-        if !config.valid() {
-            return error(Code::Invalid);
-        }
         if config.stream == Stream::Mic && self.mic_start.is_some() {
             return error(Code::Busy);
         }
@@ -959,6 +956,7 @@ mod tests {
     use super::*;
     use crate::server::{CaptureOperation, Demand};
     use litz_core::session::Trust;
+    use std::num::NonZeroU32;
     use std::sync::atomic::AtomicBool;
 
     fn id() -> (Vec<u8>, Vec<u8>) {
@@ -1075,7 +1073,7 @@ mod tests {
         };
         let mic = Config {
             stream: Stream::Mic,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         control.write(&Record::new(1, Message::Start(mic))).await?;
         reply(&mut control, 1).await?;
@@ -1111,7 +1109,7 @@ mod tests {
         let (_client, mut control) = phone(ports).await?;
         let start = Message::Start(Config {
             stream: Stream::Mic,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         });
         control.write(&Record::new(1, start)).await?;
         let started = tokio::time::timeout(Duration::from_secs(5), control.read()).await??;
@@ -1208,7 +1206,7 @@ mod tests {
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         control
             .write(&Record::new(1, Message::Start(playback)))
@@ -1284,7 +1282,7 @@ mod tests {
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         control
             .write(&Record::new(1, Message::Start(playback)))
@@ -1331,7 +1329,7 @@ mod tests {
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         control
             .write(&Record::new(1, Message::Start(playback)))
@@ -1381,7 +1379,7 @@ mod tests {
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         control
             .write(&Record::new(1, Message::Start(playback)))
@@ -1448,7 +1446,7 @@ mod tests {
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         control
             .write(&Record::new(1, Message::Start(playback)))

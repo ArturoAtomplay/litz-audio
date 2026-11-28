@@ -9,6 +9,7 @@ use litz_core::protocol::{
 };
 use litz_core::transport::{self, Control, MediaSender, Result};
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -995,11 +996,13 @@ impl Connected {
     /// Starts `stream` under a fresh epoch. The inner error is the
     /// computer's refusal.
     async fn start_stream(&mut self, stream: Stream) -> Result<std::result::Result<Config, Code>> {
-        self.epoch = self.epoch.checked_add(1).ok_or("epoch exhausted")?;
-        let config = Config {
-            stream,
-            epoch: self.epoch,
-        };
+        let epoch = self
+            .epoch
+            .checked_add(1)
+            .and_then(NonZeroU32::new)
+            .ok_or("epoch exhausted")?;
+        self.epoch = epoch.get();
+        let config = Config { stream, epoch };
         match self.rpc(Message::Start(config)).await? {
             Message::Status { running, .. } if running[stream.index()] == Some(config) => {
                 Ok(Ok(config))

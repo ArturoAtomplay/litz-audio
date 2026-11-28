@@ -322,14 +322,14 @@ async fn start(name: &str, sound: Sound<'_>) -> Agent {
 fn mic(epoch: u32) -> Config {
     Config {
         stream: Stream::Mic,
-        epoch,
+        epoch: std::num::NonZeroU32::new(epoch).unwrap(),
     }
 }
 
 fn playback(epoch: u32) -> Config {
     Config {
         stream: Stream::Playback,
-        epoch,
+        epoch: std::num::NonZeroU32::new(epoch).unwrap(),
     }
 }
 

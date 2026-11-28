@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 pub mod types;
 pub use types::*;
@@ -55,12 +56,16 @@ impl Stream {
             Self::Playback => 2,
         }
     }
-    /// Opus bitrate ceiling and congestion floor, in bits per second.
-    pub fn bitrates(self) -> (i32, i32) {
+    /// Opus bitrate ceiling, in bits per second.
+    pub fn max_bitrate(self) -> i32 {
         match self {
-            Self::Mic => (80_000, 40_000),
-            Self::Playback => (192_000, 96_000),
+            Self::Mic => 80_000,
+            Self::Playback => 192_000,
         }
+    }
+    /// The bitrate congestion never pushes below, in bits per second.
+    pub fn min_bitrate(self) -> i32 {
+        self.max_bitrate() / 2
     }
     fn wire(self) -> u16 {
         self as u16 + 1
@@ -70,12 +75,9 @@ impl Stream {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     pub stream: Stream,
-    pub epoch: u32,
+    pub epoch: NonZeroU32,
 }
 impl Config {
-    pub fn valid(self) -> bool {
-        self.epoch != 0
-    }
     pub fn index(self) -> usize {
         self.stream.index()
     }
@@ -92,13 +94,13 @@ pub struct Header {
 }
 impl Header {
     pub fn write(self, out: &mut [u8]) -> Result<(), &'static str> {
-        if out.len() < HEADER || !self.config.valid() {
+        if out.len() < HEADER {
             return Err("invalid header");
         }
         out[0] = VERSION;
         out[1] = 0;
         out[2..4].copy_from_slice(&self.config.stream.wire().to_be_bytes());
-        out[4..8].copy_from_slice(&self.config.epoch.to_be_bytes());
+        out[4..8].copy_from_slice(&self.config.epoch.get().to_be_bytes());
         out[8..12].copy_from_slice(&self.sequence.to_be_bytes());
         out[12..20].copy_from_slice(&self.timestamp.to_be_bytes());
         Ok(())
@@ -112,9 +114,8 @@ impl Header {
             || bytes.len() > limit.min(MAX_DATAGRAM)
             || bytes[0] != VERSION
             || bytes[1] != 0
-            || !config.valid()
             || bytes[2..4] != config.stream.wire().to_be_bytes()
-            || bytes[4..8] != config.epoch.to_be_bytes()
+            || bytes[4..8] != config.epoch.get().to_be_bytes()
         {
             return Err("invalid media packet");
         }
@@ -609,19 +610,20 @@ mod tests {
     fn start_golden_names_the_stream() {
         let config = Config {
             stream: Stream::Playback,
-            epoch: 3,
+            epoch: NonZeroU32::new(3).unwrap(),
         };
         let wire = Record::new(2, Message::Start(config)).encode().unwrap();
         assert_eq!(
             &wire[4..],
             br#"{"version":1,"request_id":2,"message":{"type":"Start","payload":{"stream":"playback","epoch":3}}}"#
         );
-        assert!(
-            Record::decode(
-                br#"{"version":1,"request_id":2,"message":{"type":"Start","payload":{"stream":2,"epoch":3}}}"#
-            )
-            .is_err()
-        );
+        for invalid in [
+            br#"{"version":1,"request_id":2,"message":{"type":"Start","payload":{"stream":2,"epoch":3}}}"#
+                .as_slice(),
+            br#"{"version":1,"request_id":2,"message":{"type":"Start","payload":{"stream":"mic","epoch":0}}}"#,
+        ] {
+            assert!(Record::decode(invalid).is_err());
+        }
     }
     #[test]
     fn framing_and_validation() {
@@ -639,7 +641,7 @@ mod tests {
         );
         let config = Config {
             stream: Stream::Mic,
-            epoch: 1,
+            epoch: NonZeroU32::MIN,
         };
         let mut packet = [0; HEADER + 1];
         Header {
@@ -672,7 +674,7 @@ mod tests {
         #[test]
         fn arbitrary_bytes_never_panic(bytes in prop::collection::vec(any::<u8>(), 0..2048)) {
             let _ = Record::decode(&bytes);
-            let config = Config { stream: Stream::Mic, epoch: 1 };
+            let config = Config { stream: Stream::Mic, epoch: NonZeroU32::MIN };
             let _ = Header::parse(&bytes, config, MAX_DATAGRAM);
         }
 
@@ -685,7 +687,7 @@ mod tests {
         fn protocol_messages_proptest(
             request_id in any::<u32>(),
             playback in any::<bool>(),
-            epoch in 1u32..=1000u32,
+            epoch in (1u32..=1000u32).prop_map(|epoch| NonZeroU32::new(epoch).unwrap()),
             eq0 in -12i8..=12i8,
             eq1 in -12i8..=12i8,
             eq2 in -12i8..=12i8,
