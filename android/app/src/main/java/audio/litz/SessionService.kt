@@ -48,6 +48,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -95,12 +96,15 @@ class SessionService : Service() {
     private var localError: UiText? = null
     private var active = false
     private var controlConnected = false
-    private val usbLink = MutableStateFlow(UsbLink())
+    /** Null until the first look at USB tethering finishes. */
+    private val usbLink = MutableStateFlow<UsbLink?>(null)
     internal val usb = usbLink.asStateFlow()
     /** Whether the screen wants the tether watched while nothing is streaming. */
     internal var watchUsbWhenIdle: () -> Boolean = { false }
     private var wifiFallback: String? = null
     private val usbChecks = Channel<Unit>(Channel.CONFLATED)
+    /** Orders USB and discovery changes to the selected computer's saved address. */
+    private val selectedAddress = Mutex()
     private val usbChanged =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
@@ -191,7 +195,7 @@ class SessionService : Service() {
      */
     private suspend fun followUsb(): Boolean {
         val streaming = desired.mic || desired.playback
-        if (!streaming && !watchUsbWhenIdle()) return false
+        if (!streaming && !watchUsbWhenIdle() && usbLink.value != null) return false
         val (interfaces, saved, found) =
             try {
                 withContext(Dispatchers.IO) {
@@ -214,44 +218,64 @@ class SessionService : Service() {
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
+                if (usbLink.value == null) usbLink.value = UsbLink()
                 return true
             }
-        var endpoint = usbLink.value.endpoint
-        var again = false
-        if (saved != null && found != null) {
-            if (endpoint != (saved.fingerprint to found)) {
-                if (interfaces.none { it.subnet.contains(saved.endpoint) })
-                    wifiFallback = saved.endpoint
-                endpoint = saved.fingerprint to found
-                if (!streaming) {
+        selectedAddress.withLock {
+            var endpoint = usbLink.value?.endpoint
+            var again = false
+            if (saved != null && found != null) {
+                if (endpoint != (saved.fingerprint to found)) {
+                    if (interfaces.none { it.subnet.contains(saved.endpoint) })
+                        wifiFallback = saved.endpoint
+                    endpoint = saved.fingerprint to found
+                    if (!streaming) {
+                        withContext(Dispatchers.IO) {
+                            IdentityStore(this@SessionService)
+                                .updateAddress(saved.fingerprint, found)
+                        }
+                        address(found)
+                    }
+                }
+                val current = mutable.value.status?.connectedEndpoint
+                if ((streaming || current != null) && current != found) {
+                    address(found)
+                    again = true
+                } else if (streaming && saved.endpoint != found)
                     withContext(Dispatchers.IO) {
                         IdentityStore(this@SessionService).updateAddress(saved.fingerprint, found)
                     }
-                    address(found)
-                }
-            }
-            val current = mutable.value.status?.connectedEndpoint
-            if ((streaming || current != null) && current != found) {
-                address(found)
-                again = true
-            } else if (streaming && saved.endpoint != found)
-                withContext(Dispatchers.IO) {
-                    IdentityStore(this@SessionService).updateAddress(saved.fingerprint, found)
-                }
-        } else if (interfaces.isEmpty() && endpoint != null) {
-            endpoint = null
-            if (saved != null)
-                wifiFallback?.let { fallback ->
-                    withContext(Dispatchers.IO) {
-                        IdentityStore(this@SessionService)
-                            .updateAddress(saved.fingerprint, fallback)
+            } else if (interfaces.isEmpty() && endpoint != null) {
+                endpoint = null
+                if (saved != null)
+                    wifiFallback?.let { fallback ->
+                        withContext(Dispatchers.IO) {
+                            IdentityStore(this@SessionService)
+                                .updateAddress(saved.fingerprint, fallback)
+                        }
+                        address(fallback)
                     }
-                    address(fallback)
-                }
-        } else again = interfaces.isNotEmpty() && saved != null
-        usbLink.value = UsbLink(interfaces.map { it.subnet }, endpoint)
-        return again
+            } else again = interfaces.isNotEmpty() && saved != null
+            usbLink.value = UsbLink(interfaces.map { it.subnet }, endpoint)
+            return again
+        }
     }
+
+    /**
+     * Saves the address discovery found for the selected computer and moves the session there,
+     * unless the tether reaches that computer or a session streams over USB.
+     */
+    internal suspend fun discovered(fingerprint: String, endpoint: String) =
+        selectedAddress.withLock {
+            val link = usbLink.value
+            if (link?.endpoint?.first == fingerprint) return@withLock
+            if ((desired.mic || desired.playback) && !link?.subnets.isNullOrEmpty()) return@withLock
+            val moved =
+                withContext(Dispatchers.IO) {
+                    IdentityStore(this@SessionService).updateAddress(fingerprint, endpoint)
+                }
+            if (moved) address(endpoint)
+        }
 
     /** Looks at USB tethering again after something it depends on changed. */
     internal fun checkUsb() {
@@ -388,6 +412,8 @@ class SessionService : Service() {
     /** Runs with [mutex] held, which keeps a second engine from opening. */
     private suspend fun openEngine() {
         if (engine != null) return
+        // Happy Eyeballs (RFC 8305): give the preferred USB path a moment, then use Wi-Fi.
+        withTimeoutOrNull(USB_HEAD_START_MS) { usbLink.first { it != null } }
         val opened =
             withContext(nativeDispatcher) {
                 val identity =
@@ -768,5 +794,6 @@ class SessionService : Service() {
         private const val TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
         private const val USB_STATE = "android.hardware.usb.action.USB_STATE"
         private const val NOTIFICATION = 1
+        private const val USB_HEAD_START_MS = 250L
     }
 }

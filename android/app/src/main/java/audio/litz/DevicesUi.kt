@@ -44,7 +44,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -66,9 +65,7 @@ import audio.litz.native.SessionState
 import audio.litz.native.Settings
 import audio.litz.native.VoiceSettings
 import audio.litz.native.manualEndpoint
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 
 internal val microphoneSources =
     listOf(
@@ -272,19 +269,18 @@ private fun ComputerCard(
     pairAgain: (NearbyComputer) -> Unit,
 ) {
     val nearby = ui.nearby.firstOrNull { it.fingerprint == computer.fingerprint }
+    val seen = nearby != null || ui.usb?.endpoint?.first == computer.fingerprint
     val connecting =
         status.state == SessionState.RECONNECTING ||
-            (ui.session.pending && !status.connected && (!ui.quiet || nearby != null))
-    val link by
-        produceState<Link?>(null, status.endpoint) {
-            val subnets = withContext(Dispatchers.IO) { UsbRoutes.subnets() }
-            value =
-                when {
-                    status.endpoint?.let { endpoint -> subnets.any { it.contains(endpoint) } } ==
-                        true -> Link.Usb
-                    subnets.isNotEmpty() -> Link.Tethered
-                    else -> Link.Wifi
-                }
+            (ui.session.pending && !status.connected && (!ui.quiet || seen))
+    val subnets = ui.usb?.subnets
+    val link =
+        when {
+            subnets == null -> null
+            status.endpoint?.let { endpoint -> subnets.any { it.contains(endpoint) } } == true ->
+                Link.Usb
+            subnets.isNotEmpty() -> Link.Tethered
+            else -> Link.Wifi
         }
     val (line, color) =
         when {

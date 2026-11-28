@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -57,6 +58,7 @@ internal data class UiState(
     val pairingConfirm: Boolean = false,
     val discovering: Boolean = false,
     val quiet: Boolean = false,
+    val usb: UsbLink? = null,
 )
 
 class SessionViewModel(application: Application) : AndroidViewModel(application) {
@@ -86,7 +88,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     private var addressAttempt = 0
     private var usbWatch: Job? = null
     private val usb
-        get() = service?.usb?.value ?: UsbLink()
+        get() = service?.usb?.value
 
     internal fun visible(value: Boolean) {
         visible = value
@@ -104,11 +106,10 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     /**
      * Shows the computers found in discovery update [update], unless a newer one superseded it, and
-     * saves any new address of a paired computer. While a session streams over USB, the selected
-     * computer keeps its saved address.
+     * saves any new address of a paired computer; the service decides the selected one's.
      */
     private suspend fun showNearby(nearby: List<NearbyComputer>, update: Int) {
-        val link = usb
+        val link = usb ?: UsbLink()
         val selected = mutable.value.selected
         val selectedUsb = link.endpoint?.takeIf { it.first == selected }?.second
         val candidates =
@@ -133,28 +134,23 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     link.subnets.none { it.contains(endpoint) }
             }
             ?.let { service?.rememberWifiAddress(it) }
-        val streaming = mutable.value.settings.mic || mutable.value.settings.playback
-        val keepSelected = streaming && link.subnets.isNotEmpty()
+        val bound = service
+        ordered
+            .firstOrNull { it.fingerprint == selected }
+            ?.let { bound?.discovered(it.fingerprint, it.endpoint) }
         val store = IdentityStore(context)
-        var selectedMoved = false
         val saved =
             withContext(Dispatchers.IO) {
-                for (computer in ordered) {
-                    val isSelected = computer.fingerprint == selected
-                    if (isSelected && keepSelected) continue
-                    if (store.updateAddress(computer.fingerprint, computer.endpoint) && isSelected)
-                        selectedMoved = true
-                }
+                for (computer in ordered) if (computer.fingerprint != selected || bound == null)
+                    store.updateAddress(computer.fingerprint, computer.endpoint)
                 store.saved()
             }
         mutable.update { it.copy(saved = saved) }
-        if (selectedMoved)
-            saved.firstOrNull { it.fingerprint == selected }?.let { service?.address(it.endpoint) }
         reconnectIfIdle()
     }
 
     private fun seen(ui: UiState) =
-        ui.nearby.any { it.fingerprint == ui.selected } || usb.endpoint?.first == ui.selected
+        ui.nearby.any { it.fingerprint == ui.selected } || usb?.endpoint?.first == ui.selected
 
     private fun reconnectIfIdle(): Boolean {
         val ui = mutable.value
@@ -183,17 +179,18 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
+    // Registered before discovery starts: Android reports every existing network on registration,
+    // and those must not restart a discovery that already covers them.
     private val networkCallback =
         object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                viewModelScope.launch { discovery.refresh() }
+                viewModelScope.launch { if (mutable.value.discovering) discovery.refresh() }
             }
 
             override fun onLost(network: Network) {
-                viewModelScope.launch { discovery.refresh() }
+                viewModelScope.launch { if (mutable.value.discovering) discovery.refresh() }
             }
         }
-    private var networkCallbackRegistered = false
     private val pairLifetime = Any()
     private var pairing: Pairing? = null
     private var pairJob: Job? = null
@@ -208,11 +205,13 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 bound.checkUsb()
                 usbWatch =
                     viewModelScope.launch {
-                        var previous = UsbLink()
-                        bound.usb.collect { link ->
-                            val moved = link.endpoint != null && link.endpoint != previous.endpoint
-                            val rerouted = link.subnets != previous.subnets
+                        var previous: UsbLink? = null
+                        bound.usb.filterNotNull().collect { link ->
+                            val before = previous
                             previous = link
+                            mutable.update { it.copy(usb = link) }
+                            val moved = link.endpoint != null && link.endpoint != before?.endpoint
+                            val rerouted = before != null && link.subnets != before.subnets
                             val ui = mutable.value
                             if (moved && !ui.settings.mic && !ui.settings.playback) {
                                 val saved =
@@ -282,6 +281,12 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             connection,
             Context.BIND_AUTO_CREATE,
         )
+        connectivity.registerNetworkCallback(
+            NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build(),
+            networkCallback,
+        )
         viewModelScope.launch {
             try {
                 val stored = async(Dispatchers.IO) { IdentityStore(context).computers() }
@@ -315,18 +320,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     internal fun startDiscovery() {
         mutable.update { it.copy(discovering = true) }
         service?.checkUsb()
-        runCatching {
-                discovery.start()
-                if (!networkCallbackRegistered) {
-                    connectivity.registerNetworkCallback(
-                        NetworkRequest.Builder()
-                            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                            .build(),
-                        networkCallback,
-                    )
-                    networkCallbackRegistered = true
-                }
-            }
+        runCatching { discovery.start() }
             .onFailure { error ->
                 mutable.update {
                     it.copy(
@@ -562,7 +556,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         discovery.stop()
-        if (networkCallbackRegistered) connectivity.unregisterNetworkCallback(networkCallback)
+        connectivity.unregisterNetworkCallback(networkCallback)
         cancelPair()
         collection?.cancel()
         usbWatch?.cancel()
