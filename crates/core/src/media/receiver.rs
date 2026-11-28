@@ -33,7 +33,8 @@ struct Slot {
 /// packets report negative slack. Every window, the minimum slack over the
 /// last two windows, less the consumer quantum and MARGIN, is delay that can
 /// be removed (or must be added) by resampling 0.5% faster or slower. A packet
-/// missing while nothing newer has arrived is held for one frame, not dropped.
+/// missing while nothing newer has arrived is concealed and still awaited, so
+/// a sender that pauses resumes where it stopped instead of arriving late.
 pub struct Receiver {
     config: Config,
     slots: [Slot; SLOTS],
@@ -46,7 +47,6 @@ pub struct Receiver {
     render_quantum: usize,
     started: bool,
     holding: bool,
-    hold_spent: bool,
     clock_anchor: Option<(u64, f64)>,
     rate: f64,
     ratio: f64,
@@ -97,7 +97,6 @@ impl Receiver {
             render_quantum: CHUNK,
             started: false,
             holding: false,
-            hold_spent: false,
             clock_anchor: None,
             rate: 1.0,
             ratio: 1.0,
@@ -202,7 +201,6 @@ impl Receiver {
         self.next = None;
         self.started = false;
         self.holding = false;
-        self.hold_spent = false;
         self.latest_timestamp = 0;
         self.clock_anchor = None;
         self.pcm_frames = 0;
@@ -278,14 +276,13 @@ impl Receiver {
             self.window_min = self.window_min.min(slack);
             self.delay += 0.05 * (slack - self.delay);
             self.holding = false;
-            self.hold_spent = false;
             self.next = advance;
-        } else if self.holding || self.hold_spent || newer {
+        } else if newer {
             slot.sequence = seq;
             slot.arrival = needed_at;
             slot.missed = true;
             self.next = advance;
-            if std::mem::take(&mut self.holding) && newer {
+            if std::mem::take(&mut self.holding) {
                 return Ok(());
             }
             self.concealed += 1;
@@ -293,10 +290,10 @@ impl Receiver {
         } else {
             self.concealed += 1;
             self.decoder.decode(&[], dest)?;
-            self.holding = true;
-            self.hold_spent = true;
-            self.adjust = self.adjust.min(0.0);
-            self.restart_window(now);
+            if !std::mem::replace(&mut self.holding, true) {
+                self.adjust = self.adjust.min(0.0);
+                self.restart_window(now);
+            }
         }
         self.pcm_frames += FRAME;
         Ok(())
@@ -456,6 +453,22 @@ mod tests {
             );
             assert!(r.buffer_ms() < 40.0, "ppm={ppm}: {}", r.buffer_ms());
             assert!((1.0 / r.rate - 1.0 / (1.0 + ppm / 1e6)).abs() < 0.0002);
+        }
+    }
+
+    #[test]
+    fn audio_after_a_source_pause_is_played() {
+        for pause in [0.030, 0.050, 0.070] {
+            let r = run(20.0, 192, 0.0, |seq| {
+                Some(if seq >= 200 { pause } else { 0.0 })
+            });
+            assert_eq!(r.resets, 0, "pause={pause}");
+            assert!(
+                r.concealed_frames() <= 10,
+                "pause={pause}: PLC={}",
+                r.concealed_frames()
+            );
+            assert!(r.buffer_ms() < 15.0, "pause={pause}: {}", r.buffer_ms());
         }
     }
 
