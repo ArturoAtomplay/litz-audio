@@ -37,6 +37,7 @@ import androidx.core.content.edit
 
 private const val SUPPORT_URL = "https://ko-fi.com/arturoatomplay"
 private const val SNOOZE_MS = 30L * 24 * 60 * 60 * 1000
+private const val SNOOZED_AT = "snoozed_at"
 
 internal object Ads {
     fun start(activity: ComponentActivity) = Unit
@@ -47,9 +48,7 @@ internal fun AdBanner() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("support", Context.MODE_PRIVATE) }
     var visible by remember {
-        mutableStateOf(
-            System.currentTimeMillis() - prefs.getLong("snoozed_at", 0L) !in 0..SNOOZE_MS
-        )
+        mutableStateOf(System.currentTimeMillis() - prefs.getLong(SNOOZED_AT, 0L) !in 0..SNOOZE_MS)
     }
     val uriHandler = LocalUriHandler.current
     AnimatedVisibility(visible) {
@@ -96,7 +95,7 @@ internal fun AdBanner() {
                     }
                     IconButton(
                         onClick = {
-                            prefs.edit { putLong("snoozed_at", System.currentTimeMillis()) }
+                            prefs.edit { putLong(SNOOZED_AT, System.currentTimeMillis()) }
                             visible = false
                         }
                     ) {
