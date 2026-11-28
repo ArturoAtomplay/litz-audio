@@ -8,6 +8,10 @@ use rubato::{
 
 /// Frames produced per `render` call.
 pub const CHUNK: usize = FRAME / 4;
+const _: () = assert!(
+    FRAME.is_multiple_of(CHUNK),
+    "a frame renders as whole chunks"
+);
 const SLOTS: usize = 16;
 const RATE: f64 = crate::pcm::RATE as f64;
 const FRAME_SECONDS: f64 = FRAME as f64 / RATE;

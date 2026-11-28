@@ -117,7 +117,7 @@ impl Render {
             .ok_or("install VB-CABLE, then select CABLE Output in calling apps; listening remains available")?;
         let mut client = device.get_iaudioclient()?;
         client.initialize_client(
-            &WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None),
+            &WaveFormat::new(32, 32, SampleType::Float, pcm::RATE as usize, 2, None),
             Direction::Render,
             StreamMode::EventsShared {
                 autoconvert: true,

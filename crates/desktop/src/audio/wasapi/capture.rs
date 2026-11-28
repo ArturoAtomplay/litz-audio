@@ -54,7 +54,8 @@ impl Capture {
         let device = select(route)?;
         let id = device.get_id()?;
         let mut client = device.get_iaudioclient()?;
-        let format = WaveFormat::new(32, 32, SampleType::Float, 48000, 2, None);
+        let rate = litz_core::pcm::RATE as usize;
+        let format = WaveFormat::new(32, 32, SampleType::Float, rate, 2, None);
         client.initialize_client(
             &format,
             Direction::Capture,

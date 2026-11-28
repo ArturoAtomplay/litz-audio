@@ -8,6 +8,11 @@ use std::time::{Duration, Instant};
 
 pub(super) type Result<T> = std::result::Result<T, String>;
 
+const _: () = assert!(
+    litz_core::pcm::RATE == 48_000,
+    "the time constants and filters below are designed at 48 kHz"
+);
+
 const HOLD_FRAMES: u8 = (0.200 * 48000.0 / FRAME as f64) as u8;
 const LEVEL_RELEASE_FRAMES: u16 = (0.200 * 48000.0 / FRAME as f64) as u16;
 const AUTOMATIC_THRESHOLD_FACTOR: f32 = 4.0;

@@ -15,6 +15,7 @@ const PACKETS: usize = 32;
 /// How much microphone audio may wait for the engine before a callback drops
 /// its block. Sized in time, not callbacks: bursts range from 1 to 40 ms.
 const CAPTURE_MS: usize = 200;
+const CAPTURE_SAMPLES: usize = CAPTURE_MS * litz_core::pcm::RATE as usize / 1000;
 
 #[derive(Clone, Copy)]
 pub struct Captured {
@@ -123,7 +124,7 @@ impl Ends {
 
 impl Bridge {
     fn try_new() -> std::io::Result<(Box<Self>, Ends)> {
-        let (samples_tx, samples) = RingBuffer::new(CAPTURE_MS * 48);
+        let (samples_tx, samples) = RingBuffer::new(CAPTURE_SAMPLES);
         let (blocks_tx, blocks) = RingBuffer::new(CAPTURE_MS);
         let (packets, packets_rx) = RingBuffer::new(PACKETS);
         let (installs, installs_rx) = RingBuffer::new(4);
@@ -488,7 +489,8 @@ mod tests {
             assert!(!block.gap);
             kept += block.len;
         }
-        assert!(kept > 0 && kept <= CAPTURE_MS * 48);
+        assert!(kept > 0);
+        assert!(kept <= CAPTURE_SAMPLES);
         capture();
         let next = ends.capture().unwrap();
         assert!(next.gap && next.len == burst.len());
