@@ -1,4 +1,4 @@
-use litz_core::protocol::{Endpoint, Route};
+use litz_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
 use std::time::Instant;
 use wasapi::{
     AudioClient, Device, DeviceEnumerator, Direction, Handle, SampleType, StreamMode, WaveFormat,
@@ -9,29 +9,18 @@ use crate::audio::{CAPACITY, Captured};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// Matches the adapter VB-CABLE's driver installs, not an endpoint name people
-/// can rename in Sound settings. Its "CABLE Input" and "CABLE In 16 Ch" pins
-/// both feed CABLE Output, so neither is a listening source.
-pub fn is_cable(device: &Device) -> bool {
-    device
-        .get_interface_friendlyname()
-        .is_ok_and(|name| name == "VB-Audio Virtual Cable")
-}
 pub fn outputs() -> Result<Vec<Endpoint>> {
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
-    let mut result = Vec::new();
-    for i in 0..devices.get_nbr_devices()?.min(32) {
-        let device = devices.get_device_at_index(i)?;
-        if is_cable(&device) {
-            continue;
-        }
-        let name = device.get_id()?;
-        let label = device.get_friendlyname()?;
-        if name.len() <= 256 && label.len() <= 256 {
-            result.push(Endpoint { name, label });
-        }
-    }
-    Ok(result)
+    Ok((0..devices.get_nbr_devices()?)
+        .filter_map(|i| devices.get_device_at_index(i).ok())
+        .filter_map(|device| {
+            Endpoint::new(
+                device.get_id().ok()?,
+                device.get_friendlyname().unwrap_or_default(),
+            )
+        })
+        .take(MAX_ENDPOINTS)
+        .collect())
 }
 pub fn select(route: &Route) -> Result<Device> {
     let enumerator = DeviceEnumerator::new()?;
@@ -40,8 +29,8 @@ pub fn select(route: &Route) -> Result<Device> {
         Route::Mirror { name: None } => enumerator.get_default_device(Direction::Render)?,
         Route::PhoneOnly => return Err("Phone-only output is unavailable".into()),
     };
-    if device.get_direction() != Direction::Render || is_cable(&device) {
-        return Err("Microphone loopback is not a listening source".into());
+    if device.get_direction() != Direction::Render {
+        return Err("the chosen device is not an output".into());
     }
     Ok(device)
 }

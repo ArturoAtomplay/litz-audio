@@ -214,7 +214,7 @@ pub enum PairOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Route {
     Mirror {
-        #[serde(deserialize_with = "bounds::optional_text::<_, 256>")]
+        #[serde(deserialize_with = "bounds::optional_text::<_, MAX_ENDPOINT_TEXT>")]
         name: Option<String>,
     },
     PhoneOnly,
@@ -223,10 +223,32 @@ pub enum Route {
 /// to use a route: ApplySettings must validate it again against live objects.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Endpoint {
-    #[serde(deserialize_with = "bounds::text::<_, 256>")]
+    #[serde(deserialize_with = "bounds::text::<_, MAX_ENDPOINT_TEXT>")]
     pub name: String,
-    #[serde(deserialize_with = "bounds::text::<_, 256>")]
+    #[serde(deserialize_with = "bounds::text::<_, MAX_ENDPOINT_TEXT>")]
     pub label: String,
+}
+/// Characters in an output's name or label.
+pub const MAX_ENDPOINT_TEXT: usize = 256;
+/// Outputs one inventory can carry.
+pub const MAX_ENDPOINTS: usize = 32;
+impl Endpoint {
+    /// `None` when `name` cannot be sent; a long label is shortened and an
+    /// empty one replaced by the name.
+    pub fn new(name: String, label: String) -> Option<Self> {
+        if name.is_empty() || name.chars().count() > MAX_ENDPOINT_TEXT {
+            return None;
+        }
+        let mut label = if label.is_empty() {
+            name.clone()
+        } else {
+            label
+        };
+        if let Some((end, _)) = label.char_indices().nth(MAX_ENDPOINT_TEXT) {
+            label.truncate(end);
+        }
+        Some(Self { name, label })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopRoutes {
@@ -236,13 +258,13 @@ pub struct DesktopRoutes {
     pub platform: String,
     #[serde(deserialize_with = "bounds::text::<_, 256>")]
     pub name: String,
-    #[serde(deserialize_with = "bounds::at_most::<_, _, 32>")]
+    #[serde(deserialize_with = "bounds::at_most::<_, _, MAX_ENDPOINTS>")]
     pub endpoints: Vec<Endpoint>,
     pub effective: Option<Route>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "bounds::optional_text::<_, 256>"
+        deserialize_with = "bounds::optional_text::<_, MAX_ENDPOINT_TEXT>"
     )]
     pub resolved: Option<String>,
     pub revision: u64,
@@ -511,6 +533,33 @@ mod tests {
         oversized["message"]["payload"]["desktop"]["endpoints"] =
             serde_json::json!([{"name":"x".repeat(257),"label":"Output"}]);
         assert!(Record::decode(&serde_json::to_vec(&oversized).unwrap()).is_err());
+    }
+    #[test]
+    fn every_output_with_a_sendable_name_decodes_whatever_its_label() {
+        let named = |label: &str| Endpoint::new("out".into(), label.into()).unwrap();
+        assert_eq!(named("").label, "out");
+        let long = named(&"ñ".repeat(MAX_ENDPOINT_TEXT + 1));
+        assert_eq!(long.label.chars().count(), MAX_ENDPOINT_TEXT);
+        let wide = Endpoint::new("スピーカー".repeat(50), "スピーカー".into()).unwrap();
+        let record = Record::new(
+            1,
+            Message::Capabilities {
+                desktop: Some(DesktopRoutes {
+                    voice_runtime: None,
+                    platform: "Windows".into(),
+                    name: "PC".into(),
+                    endpoints: vec![named(""), long, wide],
+                    effective: None,
+                    resolved: None,
+                    revision: 0,
+                    voice: VoiceSettings::default(),
+                    suppression_algorithms: Vec::new(),
+                }),
+            },
+        );
+        assert!(Record::decode(&record.encode().unwrap()[4..]).is_ok());
+        assert!(Endpoint::new(String::new(), "Speakers".into()).is_none());
+        assert!(Endpoint::new("x".repeat(MAX_ENDPOINT_TEXT + 1), "Speakers".into()).is_none());
     }
     #[test]
     fn input_sensitivity_is_optional_and_bounded() {

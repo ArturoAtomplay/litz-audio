@@ -12,7 +12,7 @@ use std::{
     },
 };
 
-use litz_core::protocol::Route;
+use litz_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
 
 use crate::audio::{CAPACITY, Captured};
 
@@ -37,7 +37,6 @@ impl Drop for Capture {
 
 #[derive(Default)]
 struct Devices {
-    physical: BTreeMap<u32, String>,
     sinks: BTreeMap<u32, String>,
     default: Option<String>,
     selected: Option<u32>,
@@ -50,13 +49,13 @@ impl Devices {
             .filter(|name| self.sinks.values().any(|sink| sink == name))
     }
 }
-fn physical(props: &spa::utils::dict::DictRef) -> bool {
-    props.get("media.class") == Some("Audio/Sink")
-        && props.get("device.id").is_some()
-        && props.get("node.virtual") != Some("true")
-        && props
-            .get("node.name")
-            .is_some_and(|name| !name.starts_with("litz."))
+/// Litz's own nodes carry the phone's audio, so capturing them echoes it.
+fn ours(name: &str) -> bool {
+    name.starts_with("litz.")
+}
+fn listed(props: &spa::utils::dict::DictRef) -> Option<&str> {
+    let name = props.get("node.name")?;
+    (props.get("media.class") == Some("Audio/Sink") && !ours(name)).then_some(name)
 }
 fn roundtrip(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) -> Result<()> {
     let seq = core.sync(0)?;
@@ -99,19 +98,13 @@ pub fn inventory(
         .global(move |global| {
             if global.type_ == pw::types::ObjectType::Node
                 && let Some(props) = global.props
-                && physical(props)
-                && let Some(name) = props.get("node.name")
+                && let Some(name) = listed(props)
+                && let Some(endpoint) = Endpoint::new(
+                    name.to_owned(),
+                    props.get("node.description").unwrap_or_default().to_owned(),
+                )
             {
-                let label = props.get("node.description").unwrap_or(name);
-                if name.len() <= 256 && label.len() <= 256 && added.borrow().len() < 32 {
-                    added.borrow_mut().insert(
-                        global.id,
-                        litz_core::protocol::Endpoint {
-                            name: name.to_owned(),
-                            label: label.to_owned(),
-                        },
-                    );
-                }
+                added.borrow_mut().insert(global.id, endpoint);
             }
         })
         .global_remove(move |id| {
@@ -119,7 +112,12 @@ pub fn inventory(
         })
         .register();
     roundtrip(core, mainloop)?;
-    Ok(entries.borrow().values().cloned().collect())
+    Ok(entries
+        .borrow()
+        .values()
+        .take(MAX_ENDPOINTS)
+        .cloned()
+        .collect())
 }
 /// Keeps `changed` marked whenever an output appears or goes away.
 pub struct Outputs {
@@ -138,7 +136,7 @@ pub fn watch_outputs(
         .add_listener_local()
         .global(move |global| {
             if global.type_ == pw::types::ObjectType::Node
-                && global.props.is_some_and(physical)
+                && global.props.and_then(listed).is_some()
                 && known.borrow_mut().insert(global.id)
             {
                 changed.send_replace(());
@@ -199,9 +197,6 @@ pub fn open(
                 && let Some(name) = props.get("node.name")
             {
                 let mut d = reg_devices.borrow_mut();
-                if physical(props) && d.physical.len() < 256 {
-                    d.physical.insert(global.id, name.to_owned());
-                }
                 if props.get("media.class") == Some("Audio/Sink") && d.sinks.len() < 256 {
                     d.sinks.insert(global.id, name.to_owned());
                     if follow {
@@ -246,7 +241,6 @@ pub fn open(
         })
         .global_remove(move |id| {
             let mut d = remove_devices.borrow_mut();
-            d.physical.remove(&id);
             if d.sinks.remove(&id).is_some() && follow {
                 remove_publish(&d);
             }
@@ -283,11 +277,11 @@ pub fn open(
         Route::Mirror { name: Some(name) } => {
             let mut d = devices.borrow_mut();
             let id = d
-                .physical
+                .sinks
                 .iter()
-                .find(|(_, n)| *n == name)
+                .find(|(_, n)| *n == name && !ours(n))
                 .map(|(id, _)| *id)
-                .ok_or("route conflict: target is absent or not a physical sink")?;
+                .ok_or("the chosen output is gone")?;
             d.selected = Some(id);
             resolved.send_replace(Some(name.clone()));
             props.insert("target.object", name.as_str());

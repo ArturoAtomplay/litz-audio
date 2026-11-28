@@ -87,6 +87,15 @@ impl Drop for Com {
         wasapi::deinitialize();
     }
 }
+
+/// Matches the adapter VB-CABLE's driver installs, not an endpoint name people
+/// can rename in Sound settings.
+fn is_cable(device: &wasapi::Device) -> bool {
+    device
+        .get_interface_friendlyname()
+        .is_ok_and(|name| name == "VB-Audio Virtual Cable")
+}
+
 struct Render {
     client: AudioClient,
     render: AudioRenderClient,
@@ -95,9 +104,9 @@ struct Render {
 impl Render {
     fn open() -> Result<Self> {
         let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
-        let device = (0..devices.get_nbr_devices()?.min(32))
+        let device = (0..devices.get_nbr_devices()?)
             .filter_map(|i| devices.get_device_at_index(i).ok())
-            .filter(capture::is_cable)
+            .filter(is_cable)
             .min_by_key(|device| {
                 !device
                     .get_description()

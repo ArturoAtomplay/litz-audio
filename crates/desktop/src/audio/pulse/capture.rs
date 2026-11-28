@@ -1,11 +1,10 @@
 use super::{MIC_SINK, Result, SPEAKER, Server};
 use crate::audio::{CAPACITY, Captured};
 use libpulse_binding as pulse;
-use litz_core::protocol::{Endpoint, Route};
+use litz_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
 use litz_core::wake::Wake;
 use pulse::callbacks::ListResult;
 use pulse::def::BufferAttr;
-use pulse::proplist::properties;
 use pulse::sample::{Format, Spec};
 use pulse::stream::{FlagSet as StreamFlags, PeekResult, State as StreamState, Stream};
 use std::cell::{Cell, RefCell};
@@ -14,13 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Sink {
-    name: String,
-    label: String,
+    endpoint: Endpoint,
     monitor: String,
 }
 
-/// Outputs a person can listen to: every sink except Litz's own and
-/// software sinks such as null, combine or filter sinks.
+/// Every sink except Litz's own, whose monitors carry the phone's audio.
 fn sinks(server: &mut Server) -> Result<Vec<Sink>> {
     server.wait(|context, answer| {
         let mut found = Vec::new();
@@ -28,20 +25,17 @@ fn sinks(server: &mut Server) -> Result<Vec<Sink>> {
             .introspect()
             .get_sink_info_list(move |item| match item {
                 ListResult::Item(sink) => {
-                    let class = sink.proplist.get_str(properties::DEVICE_CLASS);
                     if let (Some(name), Some(monitor)) = (&sink.name, &sink.monitor_source_name)
                         && !name.starts_with("litz.")
-                        && !matches!(class.as_deref(), Some("abstract" | "filter"))
-                        && found.len() < 32
+                        && let Some(endpoint) = Endpoint::new(
+                            name.to_string(),
+                            sink.description.as_deref().unwrap_or_default().to_owned(),
+                        )
                     {
-                        let label = sink.description.as_deref().unwrap_or(name);
-                        if name.len() <= 256 && label.len() <= 256 {
-                            found.push(Sink {
-                                name: name.to_string(),
-                                label: label.to_owned(),
-                                monitor: monitor.to_string(),
-                            });
-                        }
+                        found.push(Sink {
+                            endpoint,
+                            monitor: monitor.to_string(),
+                        });
                     }
                 }
                 _ => *answer.borrow_mut() = Some(std::mem::take(&mut found)),
@@ -52,10 +46,8 @@ fn sinks(server: &mut Server) -> Result<Vec<Sink>> {
 pub fn outputs(server: &mut Server) -> Result<Vec<Endpoint>> {
     Ok(sinks(server)?
         .into_iter()
-        .map(|sink| Endpoint {
-            name: sink.name,
-            label: sink.label,
-        })
+        .map(|sink| sink.endpoint)
+        .take(MAX_ENDPOINTS)
         .collect())
 }
 
@@ -92,9 +84,9 @@ impl Capture {
             Route::Mirror { name: Some(name) } => {
                 let sink = sinks(server)?
                     .into_iter()
-                    .find(|sink| sink.name == *name)
-                    .ok_or("route conflict: target is absent or not a physical sink")?;
-                resolved.send_replace(Some(sink.name));
+                    .find(|sink| sink.endpoint.name == *name)
+                    .ok_or("the chosen output is gone")?;
+                resolved.send_replace(Some(sink.endpoint.name));
                 sink.monitor
             }
         };

@@ -332,6 +332,7 @@ context.objects = [
  { factory = metadata args = { metadata.name = default } }
  { factory = adapter args = { factory.name = support.null-audio-sink node.name = test.output.two node.description = "Second physical output" media.class = Audio/Sink audio.position = [ FL FR ] device.id = 2 node.virtual = false } }
  { factory = adapter args = { factory.name = support.null-audio-sink node.name = test.output node.description = "Test physical output" media.class = Audio/Sink audio.position = [ FL FR ] device.id = 1 node.virtual = false } }
+ { factory = adapter args = { factory.name = support.null-audio-sink node.name = test.virtual node.description = "Virtual output" media.class = Audio/Sink audio.position = [ FL FR ] node.virtual = true } }
 ]
 "#;
 
@@ -410,6 +411,13 @@ async fn live_routes_are_revision_checked_and_do_not_restart_the_agent() {
             .iter()
             .any(|e| e.name == "test.output" && e.label == "Test physical output")
     );
+    let mut names: Vec<_> = inventory
+        .endpoints
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["test.output", "test.output.two", "test.virtual"]);
     assert_eq!(inventory.effective, Some(Route::Mirror { name: None }));
     assert_eq!(inventory.resolved, None);
     let route = Route::Mirror {
@@ -991,6 +999,7 @@ const PULSE: &str = r#"
 load-module module-native-protocol-unix
 load-module module-null-sink sink_name=test.a sink_properties='device.description="Output A" device.class=sound'
 load-module module-null-sink sink_name=test.b sink_properties='device.description="Output B" device.class=sound'
+load-module module-null-sink sink_name=test.virtual sink_properties='device.description="Virtual output"'
 load-module module-null-sink sink_name=litz.microphone_sink format=float32le rate=48000 channels=1
 load-module module-remap-source source_name=litz.microphone master=litz.microphone_sink.monitor channels=1
 set-default-sink test.a
@@ -1047,7 +1056,7 @@ async fn pulseaudio_serves_the_microphone_and_follows_the_default_output() {
     assert_eq!(desktop.resolved.as_deref(), Some("test.a"));
     let mut names: Vec<_> = desktop.endpoints.iter().map(|e| e.name.as_str()).collect();
     names.sort();
-    assert_eq!(names, ["test.a", "test.b"]);
+    assert_eq!(names, ["test.a", "test.b", "test.virtual"]);
     assert!(desktop.endpoints.iter().any(|e| e.label == "Output A"));
 
     let mic = Config {
