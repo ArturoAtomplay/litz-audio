@@ -1,7 +1,8 @@
 use litz_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
 use std::time::Instant;
 use wasapi::{
-    AudioClient, Device, DeviceEnumerator, Direction, Handle, SampleType, StreamMode, WaveFormat,
+    AudioClient, Device, DeviceEnumerator, DeviceState, Direction, Handle, SampleType, StreamMode,
+    WaveFormat,
 };
 use windows::Win32::Media::Audio::{AUDCLNT_BUFFERFLAGS_SILENT, IAudioCaptureClient};
 
@@ -25,7 +26,12 @@ pub fn outputs() -> Result<Vec<Endpoint>> {
 pub fn select(route: &Route) -> Result<Device> {
     let enumerator = DeviceEnumerator::new()?;
     let device = match route {
-        Route::Mirror { name: Some(id) } => enumerator.get_device(id)?,
+        // Activating an endpoint that is not attached can leave it invalid
+        // after it comes back.
+        Route::Mirror { name: Some(id) } => match enumerator.get_device(id)? {
+            device if device.get_state()? == DeviceState::Active => device,
+            _ => return Err("the chosen output is not connected".into()),
+        },
         Route::Mirror { name: None } => enumerator.get_default_device(Direction::Render)?,
         Route::PhoneOnly => return Err("Phone-only output is unavailable".into()),
     };
