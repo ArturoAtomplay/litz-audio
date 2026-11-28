@@ -63,12 +63,12 @@ pub fn is_capture_source(source: i32) -> bool {
     [0, 1, 5, 6, 7, 9, 10].contains(&source)
 }
 
-/// Whether applying `next` opens, closes or restarts a stream.
+/// Whether applying `next` opens, closes or restarts the phone's audio.
+/// Muting keeps the open audio and only stops or starts the mic stream.
 #[uniffi::export]
 pub fn changes_audio_path(current: Settings, next: Settings) -> bool {
     current.mic != next.mic
         || current.playback != next.playback
-        || current.muted != next.muted
         || current.source != next.source
         || current.input != next.input
         || current.output != next.output
@@ -1926,10 +1926,6 @@ mod tests {
                 ..base.clone()
             },
             Settings {
-                muted: true,
-                ..base.clone()
-            },
-            Settings {
                 source: 7,
                 ..base.clone()
             },
@@ -1952,6 +1948,12 @@ mod tests {
             ..base.clone()
         };
         assert!(!changes_audio_path(base.clone(), louder.clone()));
+        let muted = Settings {
+            muted: true,
+            ..base.clone()
+        };
+        assert!(!changes_audio_path(base.clone(), muted.clone()));
+        assert!(!changes_audio_path(muted, base.clone()));
         assert!(can_reuse_audio(&base, &louder, true, true));
         assert_eq!(
             stream_restarts(&base, &louder, [false, false]),

@@ -566,7 +566,7 @@ private fun MicrophoneCard(
     ) {
         SettingRow(
             stringResource(R.string.mute),
-            if (settings.muted) stringResource(R.string.mute_description) else null,
+            stringResource(R.string.mute_description),
             enabled = !busy && takeover == null,
             onClick = { start(settings.copy(muted = !settings.muted)) },
         ) {
