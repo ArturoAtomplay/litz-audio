@@ -37,6 +37,48 @@ fn score(clean: &[f32], output: &[f32], delay: usize) -> f64 {
     10.0 * (signal.max(1e-20) / error.max(1e-20)).log10()
 }
 
+/// The clean speech of `scenario` and the input the microphone would hear.
+fn signals(original: &[f32], scenario: &str) -> (Vec<f32>, Vec<f32>) {
+    let gain = if scenario == "quiet" { 0.1 } else { 1.0 };
+    let mut clean = vec![0.0; 48000];
+    clean.extend(original.iter().map(|x| x * gain));
+    clean.resize((clean.len() / FRAME + 101) * FRAME, 0.0);
+    let mut input = clean.clone();
+    let mut seed = 73u32;
+    for (i, x) in input.iter_mut().enumerate() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let noise = seed as i32 as f32 / i32::MAX as f32;
+        if scenario == "noise" || scenario == "quiet" {
+            *x += noise * 0.025;
+        }
+        if scenario == "impulses" && i % 12000 < 48 {
+            *x += noise * 0.2;
+        }
+        if scenario == "room" && i >= 2400 {
+            *x += clean[i - 2400] * 0.4;
+        }
+    }
+    (clean, input)
+}
+
+/// Runs `input` through a pipeline frame by frame. Returns the output and
+/// each frame's processing time in milliseconds, sorted.
+fn process(settings: VoiceSettings, input: &[f32]) -> (Vec<f32>, Vec<f64>) {
+    let mut pipeline = Pipeline::try_new(settings).unwrap();
+    let mut output = Vec::with_capacity(input.len());
+    let mut times = Vec::new();
+    for block in input.as_chunks::<FRAME>().0 {
+        let mut frame = *block;
+        let start = Instant::now();
+        pipeline.process(&mut frame).unwrap();
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert!(frame.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+        output.extend_from_slice(&frame);
+    }
+    times.sort_by(f64::total_cmp);
+    (output, times)
+}
+
 #[test]
 #[ignore = "offline WAV and timing audit; run --release --ignored --nocapture"]
 fn speech_quality_matrix() {
@@ -50,27 +92,7 @@ fn speech_quality_matrix() {
         if std::env::var("LITZ_AUDIT_SCENARIO").is_ok_and(|selected| selected != scenario) {
             continue;
         }
-        let mut clean = vec![0.0; 48000];
-        clean.extend(
-            original
-                .iter()
-                .map(|x| x * if scenario == "quiet" { 0.1 } else { 1.0 }),
-        );
-        clean.resize((clean.len() / FRAME + 101) * FRAME, 0.0);
-        let mut input = clean.clone();
-        let mut seed = 73u32;
-        for (i, x) in input.iter_mut().enumerate() {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            if scenario == "noise" || scenario == "quiet" {
-                *x += seed as i32 as f32 / i32::MAX as f32 * 0.025;
-            }
-            if scenario == "impulses" && i % 12000 < 48 {
-                *x += seed as i32 as f32 / i32::MAX as f32 * 0.2;
-            }
-            if scenario == "room" && i >= 2400 {
-                *x += clean[i - 2400] * 0.4;
-            }
-        }
+        let (clean, input) = signals(&original, scenario);
         wav(&directory.join(format!("{scenario}-input.wav")), &input);
         wav(&directory.join(format!("{scenario}-clean.wav")), &clean);
         for algorithm in [
@@ -84,18 +106,7 @@ fn speech_quality_matrix() {
                     auto_level: level,
                     ..Default::default()
                 };
-                let mut pipeline = Pipeline::try_new(settings).unwrap();
-                let mut output = Vec::with_capacity(input.len());
-                let mut times = Vec::new();
-                for block in input.as_chunks::<FRAME>().0 {
-                    let mut frame = *block;
-                    let start = Instant::now();
-                    pipeline.process(&mut frame).unwrap();
-                    times.push(start.elapsed().as_secs_f64() * 1000.0);
-                    assert!(frame.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
-                    output.extend_from_slice(&frame);
-                }
-                times.sort_by(f64::total_cmp);
+                let (output, times) = process(settings, &input);
                 let delay = match algorithm {
                     Suppression::None => 0,
                     Suppression::Rnnoise => FRAME,

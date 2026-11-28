@@ -1,11 +1,12 @@
 //! The phone's own identity and the computers it has pinned. The app keeps
 //! the serialized registry encrypted and never looks inside it.
 use crate::failure::Failure;
-use litz_core::session::{MAX_PHONES, fingerprint};
+use litz_core::session::fingerprint;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
 const MAX_STORED: usize = 32000;
+const MAX_COMPUTERS: usize = 16;
 
 /// The phone's own certificate and key, and the computer it is pinned to.
 #[derive(Clone, uniffi::Record)]
@@ -79,7 +80,10 @@ impl Registry {
     }
 
     fn selected(&self) -> Option<String> {
-        (!self.desktop.is_empty()).then(|| fingerprint(&self.desktop).to_string())
+        if self.desktop.is_empty() {
+            return None;
+        }
+        Some(fingerprint(&self.desktop).to_string())
     }
 }
 
@@ -144,7 +148,7 @@ pub fn registry_remember(
     registry
         .known_desktops
         .retain(|known| known.certificate != certificate);
-    if registry.known_desktops.len() >= MAX_PHONES {
+    if registry.known_desktops.len() >= MAX_COMPUTERS {
         return Err(invalid("saved computer list is full"));
     }
     registry.known_desktops.push(Computer {
@@ -238,17 +242,30 @@ mod tests {
         assert!(registry_phone(later.into_bytes()).is_err());
     }
 
-    #[test]
-    fn pins_follow_selection_addresses_and_forgetting() {
+    /// Computers 1 and 2 saved, with 2 selected.
+    fn two_saved() -> Vec<u8> {
         let fresh = registry_create().unwrap();
-        assert!(registry_saved(fresh.clone()).unwrap().is_empty());
-        assert_eq!(registry_selected(fresh.clone()).unwrap(), None);
         let one =
             registry_remember(fresh, "One".into(), vec![1], address("192.0.2.1:47165")).unwrap();
-        let two =
-            registry_remember(one, "Two".into(), vec![2], address("192.0.2.2:47165")).unwrap();
-        let again =
-            registry_remember(two, "x".repeat(70), vec![1], address("192.0.2.3:47165")).unwrap();
+        registry_remember(one, "Two".into(), vec![2], address("192.0.2.2:47165")).unwrap()
+    }
+
+    #[test]
+    fn a_fresh_registry_has_no_computers() {
+        let fresh = registry_create().unwrap();
+        assert!(registry_saved(fresh.clone()).unwrap().is_empty());
+        assert_eq!(registry_selected(fresh).unwrap(), None);
+    }
+
+    #[test]
+    fn pairing_again_replaces_the_pin_and_shortens_long_names() {
+        let again = registry_remember(
+            two_saved(),
+            "x".repeat(70),
+            vec![1],
+            address("192.0.2.3:47165"),
+        )
+        .unwrap();
         let saved = registry_saved(again.clone()).unwrap();
         assert_eq!(saved.len(), 2);
         let first = saved
@@ -256,27 +273,41 @@ mod tests {
             .find(|c| c.endpoint == address("192.0.2.3:47165"))
             .unwrap();
         assert_eq!(first.name.chars().count(), 64);
+        assert_eq!(registry_phone(again).unwrap().desktop, [1]);
+    }
+
+    #[test]
+    fn only_a_saved_computer_can_be_selected() {
+        let selected = registry_select(two_saved(), fingerprint(&[1]).to_string()).unwrap();
+        assert_eq!(registry_phone(selected.clone()).unwrap().desktop, [1]);
+        assert!(registry_select(selected, "unknown".into()).is_err());
+    }
+
+    #[test]
+    fn a_new_address_is_saved_once_and_followed_when_selected() {
         let pin = fingerprint(&[2]).to_string();
-        let selected = registry_select(again, pin.clone()).unwrap();
-        assert_eq!(registry_phone(selected.clone()).unwrap().desktop, [2]);
-        assert!(registry_select(selected.clone(), "unknown".into()).is_err());
-        assert!(
-            registry_update_address(selected.clone(), pin.clone(), address("192.0.2.2:47165"))
-                .unwrap()
-                .is_none()
-        );
-        let moved = registry_update_address(selected, pin.clone(), address("192.0.2.9:47165"))
+        let same = registry_update_address(two_saved(), pin.clone(), address("192.0.2.2:47165"));
+        assert!(same.unwrap().is_none());
+        let moved = registry_update_address(two_saved(), pin, address("192.0.2.9:47165"))
             .unwrap()
             .unwrap();
         assert_eq!(
-            registry_phone(moved.clone()).unwrap().endpoint,
+            registry_phone(moved).unwrap().endpoint,
             address("192.0.2.9:47165")
         );
-        let forgotten = registry_forget(moved, pin).unwrap();
+    }
+
+    #[test]
+    fn forgetting_the_selected_computer_selects_none() {
+        let forgotten = registry_forget(two_saved(), fingerprint(&[2]).to_string()).unwrap();
         assert_eq!(registry_selected(forgotten.clone()).unwrap(), None);
-        assert_eq!(registry_saved(forgotten.clone()).unwrap().len(), 1);
-        let mut full = forgotten;
-        for certificate in 10..10 + MAX_PHONES as u8 - 1 {
+        assert_eq!(registry_saved(forgotten).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_saved_computer_list_is_bounded() {
+        let mut full = two_saved();
+        for certificate in 10..10 + MAX_COMPUTERS as u8 - 2 {
             full = registry_remember(full, "N".into(), vec![certificate], address("192.0.2.1:1"))
                 .unwrap();
         }

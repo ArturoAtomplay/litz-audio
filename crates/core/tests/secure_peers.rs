@@ -72,41 +72,54 @@ async fn connect(
     let control = Control::new(c.open_bi().await?);
     Ok((c, control))
 }
-async fn open_session(control: &mut Control) -> Result<Message> {
-    control.write(&Record::new(1, Message::GetState {})).await?;
+async fn rpc(control: &mut Control, id: u32, message: Message) -> Result<Message> {
+    control.write(&Record::new(id, message)).await?;
     Ok(control.read().await?.message)
+}
+
+async fn open_session(control: &mut Control) -> Result<Message> {
+    rpc(control, 1, Message::GetState {}).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn secure_duplex_pairing_pinning_and_busy() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(15), exercise()).await?
 }
-async fn exercise() -> Result<()> {
-    let (cert, key) = identity();
-    let (phone, phone_key) = identity();
-    let trust = Arc::new(RwLock::new(
-        Trust::default().approve(&phone, "Phone", 0, None).unwrap(),
-    ));
-    let session = Arc::new(tokio::sync::Mutex::new(Session::new(0)));
+const MIC: Config = Config {
+    stream: Stream::Mic,
+    epoch: 1,
+};
+const PLAYBACK: Config = Config {
+    stream: Stream::Playback,
+    epoch: 1,
+};
+
+/// Ends a connection with `code`, after the phone has read it.
+async fn refuse(control: &mut Control, code: Code) -> Result<()> {
+    control
+        .write(&Record::new(1, Message::Error { code }))
+        .await?;
+    control.send.finish()?;
+    let _ = control.send.stopped().await;
+    Ok(())
+}
+
+/// Serves one phone at a time: strangers are unauthorized and a second
+/// trusted phone is busy.
+fn listen(
+    server: quinn::Endpoint,
+    trust: Arc<RwLock<Trust>>,
+    session: Arc<tokio::sync::Mutex<Session>>,
+) -> tokio::task::JoinHandle<()> {
     let occupied = Arc::new(tokio::sync::Mutex::new(false));
-    let server = transport::server_endpoint(
-        transport::server(cert.clone(), key)?,
-        "127.0.0.1:0".parse()?,
-    )?;
-    let addr = server.local_addr()?;
-    let listener = server.clone();
-    let shared = session.clone();
-    let shared_trust = trust.clone();
-    let accept = tokio::spawn(async move {
+    tokio::spawn(async move {
         let mut workers = tokio::task::JoinSet::new();
-        while let Some(incoming) = listener.accept().await {
+        while let Some(incoming) = server.accept().await {
             if workers.len() >= 4 {
                 incoming.refuse();
                 continue;
             }
-            let session = shared.clone();
-            let trust = shared_trust.clone();
-            let occupied = occupied.clone();
+            let (session, trust, occupied) = (session.clone(), trust.clone(), occupied.clone());
             workers.spawn(async move {
                 let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(3), incoming).await else {
                     return;
@@ -116,31 +129,11 @@ async fn exercise() -> Result<()> {
                     let request = control.read().await?;
                     assert!(matches!(request.message, Message::GetState {}));
                     let cert = transport::peer_certificate(&c)?;
-                    let trusted = trust.read().unwrap().contains(&cert);
-                    if !trusted {
-                        control
-                            .write(&Record::new(
-                                1,
-                                Message::Error {
-                                    code: Code::Unauthorized,
-                                },
-                            ))
-                            .await?;
-                        control.send.finish()?;
-                        let _ = control.send.stopped().await;
-                        return Ok(());
+                    if !trust.read().unwrap().contains(&cert) {
+                        return refuse(&mut control, Code::Unauthorized).await;
                     }
-                    {
-                        let mut in_use = occupied.lock().await;
-                        if *in_use {
-                            control
-                                .write(&Record::new(1, Message::Error { code: Code::Busy }))
-                                .await?;
-                            control.send.finish()?;
-                            let _ = control.send.stopped().await;
-                            return Ok(());
-                        }
-                        *in_use = true;
+                    if std::mem::replace(&mut *occupied.lock().await, true) {
+                        return refuse(&mut control, Code::Busy).await;
                     }
                     let result = serve(&c, &mut control, &session).await;
                     *occupied.lock().await = false;
@@ -155,14 +148,62 @@ async fn exercise() -> Result<()> {
             while workers.try_join_next().is_some() {}
         }
         workers.shutdown().await;
-    });
-    let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-    client.set_default_client_config(transport::client(
-        cert.clone(),
-        phone.clone(),
-        phone_key.clone(),
-    )?);
+    })
+}
 
+fn phone_client(desktop: &[u8], phone: Vec<u8>, key: Vec<u8>) -> Result<quinn::Endpoint> {
+    let mut endpoint = transport::client_endpoint("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(transport::client(desktop.to_vec(), phone, key)?);
+    Ok(endpoint)
+}
+
+/// Sends the phone's microphone for 2.2 s while it listens to the computer.
+/// Returns the packets it received and the energy it rendered from them.
+async fn duplex(c: &quinn::Connection) -> Result<(u32, f64)> {
+    let mut encoder = Encoder::try_new(MIC)?;
+    let mut sender = transport::MediaSender::default();
+    let mut receiver = Receiver::try_new(PLAYBACK)?;
+    let mut packet = [0; MAX_DATAGRAM];
+    let mut chunk = [0.0; CHUNK * 2];
+    let signal: [f32; FRAME] = std::array::from_fn(|i| (i as f32 * 0.13).sin() * 0.1);
+    let start = tokio::time::Instant::now();
+    let mut clock = tokio::time::interval(Duration::from_millis(10));
+    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (mut received, mut energy) = (0, 0.0);
+    for _ in 0..220 {
+        loop {
+            tokio::select! {
+                _ = clock.tick() => break,
+                packet = c.read_datagram() => {
+                    receiver.push(&packet?, start.elapsed().as_secs_f64())?;
+                    received += 1;
+                }
+            }
+        }
+        let size = encoder.encode(&signal, &mut packet, c.max_datagram_size().unwrap_or(0))?;
+        sender.send(c, &packet[..size]).await?;
+        for _ in 0..FRAME / CHUNK {
+            receiver.render(start.elapsed().as_secs_f64(), &mut chunk)?;
+            energy += chunk.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+        }
+    }
+    Ok((received, energy))
+}
+
+async fn exercise() -> Result<()> {
+    let (cert, key) = identity();
+    let (phone, phone_key) = identity();
+    let trust = Arc::new(RwLock::new(
+        Trust::default().approve(&phone, "Phone", 0, None).unwrap(),
+    ));
+    let server = transport::server_endpoint(
+        transport::server(cert.clone(), key)?,
+        "127.0.0.1:0".parse()?,
+    )?;
+    let addr = server.local_addr()?;
+    let session = Arc::new(tokio::sync::Mutex::new(Session::new(0)));
+    let accept = listen(server.clone(), trust.clone(), session);
+    let client = phone_client(&cert, phone.clone(), phone_key)?;
     let (c, mut control) = connect(&client, addr).await?;
     assert!(matches!(
         open_session(&mut control).await?,
@@ -170,12 +211,7 @@ async fn exercise() -> Result<()> {
     ));
     assert!(trust.read().unwrap().contains(&phone));
     let (stranger, stranger_key) = identity();
-    let mut stranger_client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-    stranger_client.set_default_client_config(transport::client(
-        cert.clone(),
-        stranger,
-        stranger_key,
-    )?);
+    let stranger_client = phone_client(&cert, stranger, stranger_key)?;
     let (_stranger_connection, mut stranger_control) = connect(&stranger_client, addr).await?;
     assert!(matches!(
         open_session(&mut stranger_control).await?,
@@ -183,79 +219,30 @@ async fn exercise() -> Result<()> {
             code: Code::Unauthorized
         }
     ));
-    control
-        .write(&Record::new(3, Message::Capabilities { desktop: None }))
-        .await?;
-    assert!(matches!(
-        control.read().await?.message,
-        Message::Capabilities { desktop: None }
-    ));
+    let routes = rpc(&mut control, 3, Message::Capabilities { desktop: None }).await?;
+    assert!(matches!(routes, Message::Capabilities { desktop: None }));
     let (second, mut second_control) = connect(&client, addr).await?;
     assert!(matches!(
         open_session(&mut second_control).await?,
         Message::Error { code: Code::Busy }
     ));
     second.close(0u8.into(), b"done");
-    let mic = Config {
-        stream: Stream::Mic,
-        epoch: 1,
-    };
-    let playback = Config {
-        stream: Stream::Playback,
-        epoch: 1,
-    };
-    for config in [mic, playback] {
-        control
-            .write(&Record::new(
-                config.index() as u32 + 2,
-                Message::Start(config),
-            ))
-            .await?;
+    for config in [MIC, PLAYBACK] {
+        let started = rpc(&mut control, 4, Message::Start(config)).await?;
         assert!(
-            matches!(control.read().await?.message,Message::Status { running, .. } if running[config.index()] == Some(config))
+            matches!(started, Message::Status { running, .. } if running[config.index()] == Some(config))
         );
     }
-    let mut encoder = Encoder::try_new(mic)?;
-    let mut sender = transport::MediaSender::default();
-    let mut receiver = Receiver::try_new(playback)?;
-    let mut packet = [0; MAX_DATAGRAM];
-    let mut pcm = [0.0; FRAME * 2];
-    let mut chunk = [0.0; CHUNK * 2];
-    let signal: [f32; FRAME] = std::array::from_fn(|i| (i as f32 * 0.13).sin() * 0.1);
-    let start = tokio::time::Instant::now();
-    let mut clock = tokio::time::interval(Duration::from_millis(10));
-    clock.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut received = 0;
-    let mut energy = 0.0f64;
-    let mut ticks = 0;
-    while ticks < 220 {
-        tokio::select! {
-            _ = clock.tick() => {
-                ticks += 1;
-                let size = encoder.encode(&signal,&mut packet,c.max_datagram_size().unwrap_or(0))?;
-                sender.send(&c,&packet[..size]).await?;
-                for out in pcm.as_chunks_mut::<{ CHUNK * 2 }>().0 {
-                    receiver.render(start.elapsed().as_secs_f64(), &mut chunk)?;
-                    out.copy_from_slice(&chunk);
-                }
-                energy += pcm.iter().map(|v| (*v as f64).powi(2)).sum::<f64>();
-            }
-            packet = c.read_datagram() => {
-                receiver.push(&packet?,start.elapsed().as_secs_f64())?; received += 1;
-            }
-        }
-    }
-    assert!(received > 180 && energy > 10.0);
-    control
-        .write(&Record::new(
-            9,
-            Message::Stop {
-                stream: Stream::Mic,
-            },
-        ))
-        .await?;
+    let (received, energy) = duplex(&c).await?;
+    assert!(
+        received > 180 && energy > 10.0,
+        "{received} packets, energy {energy}"
+    );
+    let stop = Message::Stop {
+        stream: Stream::Mic,
+    };
     assert!(matches!(
-        control.read().await?.message,
+        rpc(&mut control, 5, stop).await?,
         Message::Status { .. }
     ));
     c.close(0u8.into(), b"done");
@@ -278,16 +265,8 @@ async fn serve(
             },
         ))
         .await?;
-    let mic = Config {
-        stream: Stream::Mic,
-        epoch: 1,
-    };
-    let playback = Config {
-        stream: Stream::Playback,
-        epoch: 1,
-    };
-    let mut receiver = Receiver::try_new(mic)?;
-    let mut encoder = Encoder::try_new(playback)?;
+    let mut receiver = Receiver::try_new(MIC)?;
+    let mut encoder = Encoder::try_new(PLAYBACK)?;
     let mut sender = transport::MediaSender::default();
     let signal: [f32; FRAME * 2] = std::array::from_fn(|i| (i as f32 * 0.07).sin() * 0.1);
     let mut packet = [0; MAX_DATAGRAM];

@@ -452,6 +452,16 @@ mod tests {
         };
         assert_eq!(fingerprint.len(), 64);
         assert!(!certificate.is_empty());
+        assert!(
+            manual_attempt("0".repeat(64), PairOutcome::Accepted)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_refusal_reaches_the_phone_as_its_own_failure() -> Result<()> {
         let declined = manual_attempt(String::new(), PairOutcome::Declined)
             .await
             .unwrap_err();
@@ -462,11 +472,6 @@ mod tests {
         assert_eq!(
             Failure::of(unavailable.as_ref()),
             Failure::PromptUnavailable
-        );
-        assert!(
-            manual_attempt("0".repeat(64), PairOutcome::Accepted)
-                .await
-                .is_err()
         );
         Ok(())
     }

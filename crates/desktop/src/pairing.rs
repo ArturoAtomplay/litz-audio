@@ -327,150 +327,170 @@ mod tests {
             identity.signing_key.serialize_der(),
         )
     }
+
+    /// The server's side of a fresh connection from `client`, which is kept
+    /// open alongside it.
+    async fn accepted(
+        server: &quinn::Endpoint,
+        client: &quinn::Endpoint,
+    ) -> transport::Result<(quinn::Connection, quinn::Connection)> {
+        let (connecting, accepting) =
+            tokio::join!(client.connect(server.local_addr()?, "litz.local")?, async {
+                server.accept().await.unwrap().await
+            });
+        Ok((accepting?, connecting?))
+    }
+
+    /// The (generation, owner, owned) of an ownership reply.
+    fn lease(message: Message) -> (u64, Option<String>, bool) {
+        let Message::Ownership {
+            generation,
+            owner,
+            owned,
+        } = message
+        else {
+            panic!("expected the ownership, got {message:?}");
+        };
+        (generation, owner, owned)
+    }
+
+    /// A hub saving to its own temporary directory, removed on drop.
+    struct Store {
+        directory: std::path::PathBuf,
+        identity: Arc<Mutex<Identity>>,
+        hub: Arc<Hub>,
+        cert: Vec<u8>,
+        key: Vec<u8>,
+    }
+
+    impl Store {
+        fn new() -> transport::Result<Self> {
+            let (cert, key) = id();
+            let mut nonce = [0; 8];
+            getrandom::fill(&mut nonce)?;
+            let directory =
+                std::env::temp_dir().join(format!("litz-lease-{:016x}", u64::from_ne_bytes(nonce)));
+            std::fs::create_dir(&directory)?;
+            let identity = Arc::new(Mutex::new(Identity {
+                registry_version: 1,
+                certificate: cert.clone(),
+                private_key: key.clone(),
+                trust: Trust::default(),
+                bind: "127.0.0.1:0".parse()?,
+            }));
+            let hub = Hub::new(identity.clone(), directory.join("identity.json"));
+            Ok(Self {
+                directory,
+                identity,
+                hub,
+                cert,
+                key,
+            })
+        }
+
+        fn saved(&self) -> transport::Result<Identity> {
+            let bytes = std::fs::read(self.directory.join("identity.json"))?;
+            Ok(serde_json::from_slice(&crate::platform::unprotect(
+                &bytes,
+            )?)?)
+        }
+
+        /// A phone endpoint for `phone` that trusts this computer.
+        fn client(&self, phone: Vec<u8>, key: Vec<u8>) -> transport::Result<quinn::Endpoint> {
+            let mut endpoint = transport::client_endpoint("127.0.0.1:0".parse()?)?;
+            endpoint.set_default_client_config(transport::client(self.cert.clone(), phone, key)?);
+            Ok(endpoint)
+        }
+    }
+
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.directory.join("identity.json"));
+            let _ = std::fs::remove_dir(&self.directory);
+        }
+    }
+
     #[tokio::test]
     async fn two_saved_phones_require_explicit_current_generation_handoff() -> transport::Result<()>
     {
-        let (cert, key) = id();
+        let store = Store::new()?;
+        let hub = &store.hub;
         let (one, one_key) = id();
         let (two, two_key) = id();
-        let mut nonce = [0; 8];
-        getrandom::fill(&mut nonce).unwrap();
-        let directory =
-            std::env::temp_dir().join(format!("litz-lease-{:016x}", u64::from_ne_bytes(nonce)));
-        std::fs::create_dir(&directory)?;
-        let path = directory.join("identity.json");
-        let identity = Arc::new(Mutex::new(Identity {
-            registry_version: 1,
-            certificate: cert.clone(),
-            private_key: key.clone(),
-            trust: Trust::default(),
-            bind: "127.0.0.1:0".parse()?,
-        }));
-        let hub = Hub::new(identity.clone(), path.clone());
         hub.approve(&one, "Phone one", None).await?;
         hub.approve(&two, "Phone two", None).await?;
         hub.approve(&one, "Duplicate", None).await?;
-        assert_eq!(identity.lock().unwrap().trust.phones.len(), 2);
+        assert_eq!(store.identity.lock().unwrap().trust.phones.len(), 2);
         let server = transport::server_endpoint(
-            transport::server(cert.clone(), key)?,
+            transport::server(store.cert.clone(), store.key.clone())?,
             "127.0.0.1:0".parse()?,
         )?;
-        let mut a = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-        a.set_default_client_config(transport::client(cert.clone(), one.clone(), one_key)?);
-        let mut b = transport::client_endpoint("127.0.0.1:0".parse()?)?;
-        b.set_default_client_config(transport::client(cert, two.clone(), two_key)?);
-        let (client_one, server_one) =
-            tokio::join!(a.connect(server.local_addr()?, "litz.local")?, async {
-                server.accept().await.unwrap().await
-            });
-        let _client_one = client_one?;
-        let server_one = server_one?;
+        let a = store.client(one.clone(), one_key)?;
+        let b = store.client(two.clone(), two_key)?;
+        let (server_one, _client_one) = accepted(&server, &a).await?;
         hub.register(&server_one)?;
-        let (client_two, server_two) =
-            tokio::join!(b.connect(server.local_addr()?, "litz.local")?, async {
-                server.accept().await.unwrap().await
-            });
-        let _client_two = client_two?;
-        let server_two = server_two?;
+        let (server_two, _client_two) = accepted(&server, &b).await?;
         hub.register(&server_two)?;
-        assert!(matches!(
-            hub.acquire(&one, &server_one, None)?,
-            Message::Ownership {
-                generation: 1,
-                owned: true,
-                ..
-            }
-        ));
-        assert!(matches!(
-            hub.acquire(&two, &server_two, None)?,
-            Message::Ownership {
-                generation: 1,
-                owned: false,
-                ..
-            }
-        ));
+        let (generation, _, owned) = lease(hub.acquire(&one, &server_one, None)?);
+        assert_eq!((generation, owned), (1, true));
+        let (generation, _, owned) = lease(hub.acquire(&two, &server_two, None)?);
+        assert_eq!((generation, owned), (1, false));
         assert!(server_one.close_reason().is_none());
-        assert!(matches!(
-            hub.acquire(&two, &server_two, Some(0))?,
-            Message::Ownership { owned: false, .. }
-        ));
-        assert!(matches!(
-            hub.acquire(&two, &server_two, Some(1))?,
-            Message::Ownership {
-                generation: 2,
-                owned: true,
-                ..
-            }
-        ));
+        assert!(!lease(hub.acquire(&two, &server_two, Some(0))?).2);
+        let (generation, _, owned) = lease(hub.acquire(&two, &server_two, Some(1))?);
+        assert_eq!((generation, owned), (2, true));
         hub.release(&server_one); // displaced worker cleanup cannot clear new owner
-        assert!(matches!(
-            hub.status(&server_two),
-            Message::Ownership {
-                generation: 2,
-                owned: true,
-                ..
-            }
-        ));
+        let (generation, _, owned) = lease(hub.status(&server_two));
+        assert_eq!((generation, owned), (2, true));
         assert!(hub.trusted(&one) && hub.trusted(&two));
-        let (replacement_client, replacement_server) =
-            tokio::join!(b.connect(server.local_addr()?, "litz.local")?, async {
-                server.accept().await.unwrap().await
-            });
-        let _replacement_client = replacement_client?;
-        let replacement_server = replacement_server?;
+        let (replacement_server, _replacement_client) = accepted(&server, &b).await?;
         hub.register(&replacement_server)?;
-        assert!(matches!(
-            hub.status(&replacement_server),
-            Message::Ownership {
-                owner: None,
-                owned: false,
-                ..
-            }
-        ));
-        assert!(matches!(
-            hub.acquire(&two, &replacement_server, None)?,
-            Message::Ownership {
-                generation: 3,
-                owned: true,
-                ..
-            }
-        ));
+        let (_, owner, owned) = lease(hub.status(&replacement_server));
+        assert!(owner.is_none() && !owned);
+        let (generation, _, owned) = lease(hub.acquire(&two, &replacement_server, None)?);
+        assert_eq!((generation, owned), (3, true));
         hub.release(&server_two);
-        assert!(matches!(
-            hub.status(&replacement_server),
-            Message::Ownership { owned: true, .. }
-        ));
-        let (idle_client, idle_server) =
-            tokio::join!(b.connect(server.local_addr()?, "litz.local")?, async {
-                server.accept().await.unwrap().await
-            });
-        let _idle_client = idle_client?;
-        let idle_server = idle_server?;
+        assert!(lease(hub.status(&replacement_server)).2);
+
+        let (idle_server, _idle_client) = accepted(&server, &b).await?;
         hub.register(&idle_server)?;
-        assert!(idle_server.close_reason().is_none());
         hub.forget(&two).await?;
         assert!(idle_server.close_reason().is_some());
         assert!(replacement_server.close_reason().is_some());
         assert!(!hub.trusted(&two));
         assert!(hub.acquire(&two, &server_two, None).is_err());
-        assert!(matches!(
-            hub.status(&server_one),
-            Message::Ownership { owner: None, .. }
-        ));
-        let restored: Identity =
-            serde_json::from_slice(&crate::platform::unprotect(&std::fs::read(&path)?)?)?;
-        assert!(restored.trust.contains(&one) && !restored.trust.contains(&two));
-        identity.lock().unwrap().trust = restored.trust;
-        let failed = Hub::new(identity, directory.join("missing/identity.json"));
-        assert!(failed.approve(&two, "Phone two", None).await.is_err());
-        assert!(!failed.trusted(&two));
+        assert!(lease(hub.status(&server_one)).1.is_none());
+        let saved = store.saved()?;
+        assert!(saved.trust.contains(&one) && !saved.trust.contains(&two));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_approval_that_cannot_be_saved_trusts_nobody() -> transport::Result<()> {
+        let store = Store::new()?;
+        let unsaved = Hub::new(
+            store.identity.clone(),
+            store.directory.join("missing/identity.json"),
+        );
+        let (phone, _) = id();
+        assert!(unsaved.approve(&phone, "Phone", None).await.is_err());
+        assert!(!unsaved.trusted(&phone));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn approvals_wait_for_the_save_in_progress() -> transport::Result<()> {
+        let store = Store::new()?;
+        let hub = &store.hub;
+        let (one, _) = id();
+        let (two, _) = id();
+        hub.approve(&one, "Phone one", None).await?;
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-        let write_hub = hub.clone();
-        let peer = two.clone();
-        let writer = tokio::spawn(async move {
-            write_hub
-                .persist(
+        let writer = tokio::spawn({
+            let (hub, peer) = (hub.clone(), two.clone());
+            async move {
+                hub.persist(
                     move |trust| trust.approve(&peer, "Two", 0, None).map_err(|_| "approve"),
                     None,
                     move |path, identity| {
@@ -480,26 +500,41 @@ mod tests {
                     },
                 )
                 .await
+            }
         });
         started_rx.await?;
         assert!(hub.trusted(&one));
-        assert!(!hub.trusted(&two));
-        let queued_hub = hub.clone();
-        let queued_peer = two.clone();
-        let queued =
-            tokio::spawn(async move { queued_hub.approve(&queued_peer, "Queued", None).await });
+        assert!(
+            !hub.trusted(&two),
+            "a phone is trusted only once it is saved"
+        );
+        let queued = tokio::spawn({
+            let (hub, peer) = (hub.clone(), two.clone());
+            async move { hub.approve(&peer, "Queued", None).await }
+        });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!queued.is_finished());
         resume_tx.send(())?;
         writer.await??;
         queued.await??;
         assert!(hub.trusted(&two));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_save_that_may_be_lost_stops_trusting_every_phone() -> transport::Result<()> {
+        let store = Store::new()?;
+        let hub = &store.hub;
+        let (one, _) = id();
+        let (two, _) = id();
+        hub.approve(&one, "Phone one", None).await?;
+        hub.approve(&two, "Phone two", None).await?;
         let watching = tokio::spawn({
             let hub = hub.clone();
             async move { hub.storage_failed().await }
         });
-        assert!(
-            hub.persist(
+        let forgotten = hub
+            .persist(
                 {
                     let two = two.clone();
                     move |trust| Ok(trust.forget(&two))
@@ -512,15 +547,13 @@ mod tests {
                     )))
                 },
             )
-            .await
-            .is_err()
-        );
+            .await;
+        assert!(forgotten.is_err());
         assert!(hub.failed());
         tokio::time::timeout(Duration::from_secs(1), watching).await??;
         assert!(!hub.trusted(&one) && !hub.trusted(&two));
-        assert!(hub.approve(&two, "Retry", None).await.is_err());
-        std::fs::remove_file(path)?;
-        std::fs::remove_dir(directory)?;
+        let (retry, _) = id();
+        assert!(hub.approve(&retry, "Retry", None).await.is_err());
         Ok(())
     }
 }

@@ -1828,90 +1828,69 @@ mod tests {
             raw_supported: true,
             ..Settings::default()
         };
-        assert_eq!(
-            stream_restarts(
-                &listening,
-                &Settings {
-                    mic: true,
-                    ..listening.clone()
-                },
-                [false, false],
-            ),
-            [true, false]
-        );
         let duplex = Settings {
             mic: true,
             ..listening.clone()
         };
-        assert_eq!(
-            stream_restarts(&duplex, &listening, [false, false]),
-            [false, false]
-        );
-        assert_eq!(
-            stream_restarts(
-                &duplex,
-                &Settings {
-                    output: 12,
-                    ..duplex.clone()
-                },
-                [false, false],
-            ),
-            [false, true]
-        );
-        assert_eq!(
-            stream_restarts(
-                &duplex,
-                &Settings {
-                    source: 5,
-                    ..duplex.clone()
-                },
-                [false, false],
-            ),
-            [true, false]
-        );
         let microphone = Settings {
             mic: true,
             ..Settings::default()
         };
-        assert_eq!(
-            stream_restarts(
-                &microphone,
-                &Settings {
-                    source: 5,
-                    ..microphone.clone()
-                },
-                [false, false],
-            ),
-            [true, false]
+        let with = |base: &Settings, change: fn(&mut Settings)| {
+            let mut next = base.clone();
+            change(&mut next);
+            next
+        };
+        let check = |old: &Settings, new: &Settings, missing: [bool; 2], restarts: [bool; 2]| {
+            assert_eq!(
+                stream_restarts(old, new, missing),
+                restarts,
+                "{old:?} -> {new:?}"
+            );
+        };
+        let none = [false; 2];
+        check(&listening, &duplex, none, [true, false]);
+        check(&duplex, &listening, none, [false, false]);
+        check(
+            &duplex,
+            &with(&duplex, |s| s.output = 12),
+            none,
+            [false, true],
         );
-        assert_eq!(
-            stream_restarts(&duplex, &duplex, [true, true]),
-            [true, true]
+        check(
+            &duplex,
+            &with(&duplex, |s| s.source = 5),
+            none,
+            [true, false],
         );
-        assert_eq!(
-            stream_restarts(&microphone, &microphone, [true, false]),
-            [true, false]
+        check(
+            &microphone,
+            &with(&microphone, |s| s.source = 5),
+            none,
+            [true, false],
         );
+        check(&duplex, &duplex, [true, true], [true, true]);
+        check(&microphone, &microphone, [true, false], [true, false]);
+    }
+
+    #[test]
+    fn a_chosen_capture_source_wins_over_the_raw_default() {
         let selected = Settings {
             source: 5,
             ..Settings::default()
         };
         assert_eq!(capture_source(&selected), 5);
-        assert_eq!(
-            capture_source(&Settings {
-                playback: true,
-                ..selected.clone()
-            }),
-            5
-        );
-        assert_eq!(
-            capture_source(&Settings {
-                source: 0,
-                raw_supported: true,
-                ..selected
-            }),
-            9
-        );
+        let listening = Settings {
+            playback: true,
+            ..selected.clone()
+        };
+        assert_eq!(capture_source(&listening), 5);
+        let raw = Settings {
+            source: 0,
+            raw_supported: true,
+            ..selected
+        };
+        assert_eq!(capture_source(&raw), 9);
     }
 
     #[test]

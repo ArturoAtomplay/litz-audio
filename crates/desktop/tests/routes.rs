@@ -24,7 +24,6 @@ impl Drop for Fixture {
             let _ = child.kill();
             let _ = child.wait();
         }
-        // Only this test's exact files; never remove a user directory recursively.
         if let Ok(entries) = fs::read_dir(&self.directory) {
             for entry in entries.flatten() {
                 if entry.file_type().is_ok_and(|t| !t.is_dir()) {
@@ -150,8 +149,8 @@ enum Sound<'a> {
 fn litzd(runtime: &std::path::Path, state: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_litzd"));
     command
-        .env("LITZ_DISABLE_DISCOVERY", "1")
         // Keep the private fixture from advertising on the user's LAN.
+        .env("LITZ_DISABLE_DISCOVERY", "1")
         .env("PATH", runtime)
         .env("XDG_STATE_HOME", state)
         .env("XDG_RUNTIME_DIR", runtime)
@@ -177,19 +176,15 @@ async fn exited(mut child: Child) -> std::process::Output {
     child.wait_with_output().unwrap()
 }
 
-/// Starts a private sound server and the agent, and pairs one phone with it.
-async fn start(name: &str, sound: Sound<'_>) -> Agent {
-    let mut nonce = [0; 8];
-    getrandom::fill(&mut nonce).unwrap();
-    let directory =
-        std::env::temp_dir().join(format!("litz-{name}-{:016x}", u64::from_ne_bytes(nonce)));
-    fs::create_dir(&directory).unwrap();
-    let mut fixture = Fixture {
-        children: vec![],
-        daemon_input: None,
-        prompts: None,
-        directory: directory.clone(),
-    };
+async fn wait_for(path: &std::path::Path, server: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "private {server} did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn serve_sound(directory: &std::path::Path, sound: Sound<'_>) -> Vec<Child> {
     match sound {
         Sound::PipeWire {
             config: pipewire,
@@ -197,29 +192,20 @@ async fn start(name: &str, sound: Sound<'_>) -> Agent {
         } => {
             let config = directory.join("pipewire.conf");
             fs::write(&config, pipewire).unwrap();
-            fixture.children.push(
-                Command::new("pipewire")
+            let mut children = vec![
+                tool(directory, "pipewire")
                     .args(["-c", config.to_str().unwrap()])
-                    .env("XDG_RUNTIME_DIR", &directory)
-                    .env("PIPEWIRE_RUNTIME_DIR", &directory)
                     .stdout(Stdio::null())
-                    .stderr(Stdio::inherit())
                     .spawn()
                     .unwrap(),
-            );
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !directory.join("pipewire-0").exists() {
-                assert!(Instant::now() < deadline, "private PipeWire did not start");
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            ];
+            wait_for(&directory.join("pipewire-0"), "PipeWire").await;
             if wireplumber {
-                fixture.children.push(
-                    Command::new("wireplumber")
+                children.push(
+                    tool(directory, "wireplumber")
                         .args(["-p", "policy"])
-                        .env("XDG_RUNTIME_DIR", &directory)
-                        .env("PIPEWIRE_RUNTIME_DIR", &directory)
-                        .env("XDG_STATE_HOME", &directory)
-                        .env("XDG_CONFIG_HOME", &directory)
+                        .env("XDG_STATE_HOME", directory)
+                        .env("XDG_CONFIG_HOME", directory)
                         .env_remove("DBUS_SESSION_BUS_ADDRESS")
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -228,54 +214,77 @@ async fn start(name: &str, sound: Sound<'_>) -> Agent {
                 );
                 tokio::time::sleep(Duration::from_millis(1500)).await;
             }
+            children
         }
         Sound::Pulse { script } => {
             let config = directory.join("default.pa");
             fs::write(&config, script).unwrap();
-            fixture.children.push(
-                Command::new("pulseaudio")
-                    .args(["-n", "--daemonize=no", "--exit-idle-time=-1", "-F"])
-                    .arg(&config)
-                    .env("XDG_RUNTIME_DIR", &directory)
-                    .env("HOME", &directory)
-                    .env("XDG_CONFIG_HOME", &directory)
-                    .env_remove("PULSE_SERVER")
-                    .env_remove("DBUS_SESSION_BUS_ADDRESS")
-                    .env_remove("DISPLAY")
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .unwrap(),
-            );
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !directory.join("pulse/native").exists() {
-                assert!(
-                    Instant::now() < deadline,
-                    "private PulseAudio did not start"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            let pulseaudio = tool(directory, "pulseaudio")
+                .args(["-n", "--daemonize=no", "--exit-idle-time=-1", "-F"])
+                .arg(&config)
+                .env("XDG_CONFIG_HOME", directory)
+                .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env_remove("DISPLAY")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            wait_for(&directory.join("pulse/native"), "PulseAudio").await;
+            vec![pulseaudio]
         }
     }
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let address = socket.local_addr().unwrap();
-    drop(socket);
-    let desktop = rcgen::generate_simple_self_signed(vec!["litz.local".into()]).unwrap();
-    let phone = rcgen::generate_simple_self_signed(vec!["litz.local".into()]).unwrap();
-    let cert = desktop.cert.der().to_vec();
-    let state = directory.join("litz");
-    fs::create_dir(&state).unwrap();
+}
+
+/// Writes a fresh desktop identity bound to `address` and returns its
+/// certificate.
+fn write_identity(state: &std::path::Path, address: std::net::SocketAddr) -> Vec<u8> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let desktop = rcgen::generate_simple_self_signed(vec!["litz.local".into()]).unwrap();
+    let cert = desktop.cert.der().to_vec();
+    fs::create_dir(state).unwrap();
+    fs::set_permissions(state, fs::Permissions::from_mode(0o700)).unwrap();
     let identity = serde_json::json!({"registry_version":1,
         "certificate":cert, "private_key":desktop.signing_key.serialize_der(),
         "bind":address, "trust":{"phones":[]}});
-    fs::write(state.join("identity.json"), identity.to_string()).unwrap();
-    fs::set_permissions(
-        state.join("identity.json"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
+    let path = state.join("identity.json");
+    fs::write(&path, identity.to_string()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    cert
+}
+
+/// A phone endpoint with its own new identity that trusts `desktop`.
+fn phone_endpoint(desktop: &[u8]) -> quinn::Endpoint {
+    let phone = rcgen::generate_simple_self_signed(vec!["litz.local".into()]).unwrap();
+    let mut endpoint = transport::client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(
+        transport::client(
+            desktop.to_vec(),
+            phone.cert.der().to_vec(),
+            phone.signing_key.serialize_der(),
+        )
+        .unwrap(),
+    );
+    endpoint
+}
+
+/// Starts a private sound server and the agent, and pairs one phone with it.
+async fn start(name: &str, sound: Sound<'_>) -> Agent {
+    let mut nonce = [0; 8];
+    getrandom::fill(&mut nonce).unwrap();
+    let directory =
+        std::env::temp_dir().join(format!("litz-{name}-{:016x}", u64::from_ne_bytes(nonce)));
+    fs::create_dir(&directory).unwrap();
+    let mut fixture = Fixture {
+        children: serve_sound(&directory, sound).await,
+        daemon_input: None,
+        prompts: None,
+        directory: directory.clone(),
+    };
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    drop(socket);
+    let state = directory.join("litz");
+    let cert = write_identity(&state, address);
     fixture.children.push(
         litzd(&directory, &directory)
             .stdin(Stdio::piped())
@@ -289,15 +298,7 @@ async fn start(name: &str, sound: Sound<'_>) -> Agent {
     fixture.prompts = Some(watch_prompts(
         fixture.children[daemon].stderr.take().unwrap(),
     ));
-    let mut endpoint = transport::client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(
-        transport::client(
-            cert.clone(),
-            phone.cert.der().to_vec(),
-            phone.signing_key.serialize_der(),
-        )
-        .unwrap(),
-    );
+    let endpoint = phone_endpoint(&cert);
     tokio::time::sleep(Duration::from_millis(250)).await;
     let pairing_connection = tokio::time::timeout(
         Duration::from_secs(5),
@@ -318,6 +319,164 @@ async fn start(name: &str, sound: Sound<'_>) -> Agent {
     }
 }
 
+fn mic(epoch: u32) -> Config {
+    Config {
+        stream: Stream::Mic,
+        epoch,
+    }
+}
+
+fn playback(epoch: u32) -> Config {
+    Config {
+        stream: Stream::Playback,
+        epoch,
+    }
+}
+
+fn chosen(name: &str) -> Route {
+    Route::Mirror {
+        name: Some(name.into()),
+    }
+}
+
+fn apply(expected_revision: u64, route: Route) -> Message {
+    Message::ApplySettings {
+        expected_revision,
+        route,
+    }
+}
+
+fn acquire(expected_generation: Option<u64>) -> Message {
+    Message::Acquire {
+        expected_generation,
+    }
+}
+
+fn stop(stream: Stream) -> Message {
+    Message::Stop { stream }
+}
+
+/// The (revision, running) status the agent answers `message` with.
+async fn status(control: &mut Control, id: u32, message: Message) -> (u64, [Option<Config>; 2]) {
+    match rpc(control, id, message).await {
+        Message::Status { revision, running } => (revision, running),
+        other => panic!("expected a status, got {other:?}"),
+    }
+}
+
+/// The code the agent refuses `message` with.
+async fn refused(control: &mut Control, id: u32, message: Message) -> Code {
+    match rpc(control, id, message).await {
+        Message::Error { code } => code,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// The (generation, owner, owned) the agent answers `message` with.
+async fn ownership(
+    control: &mut Control,
+    id: u32,
+    message: Message,
+) -> (u64, Option<String>, bool) {
+    match rpc(control, id, message).await {
+        Message::Ownership {
+            generation,
+            owner,
+            owned,
+        } => (generation, owner, owned),
+        other => panic!("expected the ownership, got {other:?}"),
+    }
+}
+
+async fn routes(control: &mut Control, id: u32) -> litz_core::protocol::DesktopRoutes {
+    match rpc(control, id, capabilities()).await {
+        Message::Capabilities {
+            desktop: Some(desktop),
+        } => desktop,
+        other => panic!("expected the routes, got {other:?}"),
+    }
+}
+
+/// Waits for the agent to push routes that resolve to `resolved`. Any other
+/// push means following the output stopped listening.
+async fn followed(
+    control: &mut Control,
+    resolved: Option<&str>,
+) -> litz_core::protocol::DesktopRoutes {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let record = tokio::time::timeout_at(deadline, control.read())
+            .await
+            .unwrap_or_else(|_| panic!("{resolved:?} was not followed"))
+            .unwrap();
+        assert_eq!(record.request_id, 0);
+        let Message::Capabilities {
+            desktop: Some(desktop),
+        } = record.message
+        else {
+            panic!(
+                "following the output stopped listening: {:?}",
+                record.message
+            );
+        };
+        if desktop.resolved.as_deref() == resolved {
+            return desktop;
+        }
+    }
+}
+
+/// A sound-server tool aimed at the test's private server.
+fn tool(directory: &std::path::Path, program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("XDG_RUNTIME_DIR", directory)
+        .env("PIPEWIRE_RUNTIME_DIR", directory)
+        .env("HOME", directory)
+        .env_remove("PULSE_SERVER");
+    command
+}
+
+/// Runs a tool against the private server and returns what it printed.
+fn run(directory: &std::path::Path, program: &str, args: &[&str]) -> String {
+    let output = tool(directory, program).args(args).output().unwrap();
+    assert!(output.status.success(), "{program} {args:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn set_default(directory: &std::path::Path, key: &str, name: &str) {
+    let value = serde_json::json!({ "name": name }).to_string();
+    let args = ["-n", "default", "0", key, &value, "Spa:String:JSON"];
+    run(directory, "pw-metadata", &args);
+}
+
+async fn dial(endpoint: &quinn::Endpoint, address: std::net::SocketAddr) -> quinn::Connection {
+    endpoint
+        .connect(address, "litz.local")
+        .unwrap()
+        .await
+        .unwrap()
+}
+
+async fn connect(
+    endpoint: &quinn::Endpoint,
+    address: std::net::SocketAddr,
+) -> (quinn::Connection, Control) {
+    let connection = dial(endpoint, address).await;
+    let control = Control::new(connection.open_bi().await.unwrap());
+    (connection, control)
+}
+
+/// Writes 0.25 to both channels of a stereo player until it closes.
+fn play_tone(player: &mut Child) {
+    let mut tone = player.stdin.take().unwrap();
+    std::thread::spawn(move || {
+        let frame: Vec<u8> = (0..480)
+            .flat_map(|_| [0.25f32.to_ne_bytes(), 0.25f32.to_ne_bytes()].concat())
+            .collect();
+        while tone.write_all(&frame).is_ok() {}
+    });
+}
+
 const ROUTES: &str = r#"
 context.properties = { core.daemon = true core.name = pipewire-0 }
 context.spa-libs = { support.* = support/libspa-support audio.convert.* = audioconvert/libspa-audioconvert }
@@ -336,75 +495,31 @@ context.objects = [
 ]
 "#;
 
+fn private_routes() -> Sound<'static> {
+    Sound::PipeWire {
+        config: ROUTES,
+        wireplumber: false,
+    }
+}
+
+/// A phone that owns the agent's audio.
+async fn owner(agent: &Agent) -> (quinn::Connection, Control) {
+    let (connection, mut control) = connect(&agent.endpoint, agent.address).await;
+    status(&mut control, 1, Message::GetState {}).await;
+    assert!(ownership(&mut control, 2, acquire(None)).await.2);
+    (connection, control)
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires pipewire executable; run in nix develop"]
-async fn live_routes_are_revision_checked_and_do_not_restart_the_agent() {
-    let Agent {
-        mut fixture,
-        daemon,
-        endpoint,
-        address,
-        cert,
-        directory,
-        state,
-    } = start(
-        "routes",
-        Sound::PipeWire {
-            config: ROUTES,
-            wireplumber: false,
-        },
-    )
-    .await;
-    let cli_directory = fixture.directory.clone();
-    let litzd = move |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_litzd"))
-            .args(args)
-            .env("XDG_STATE_HOME", &cli_directory)
-            .env("XDG_RUNTIME_DIR", &cli_directory)
-            .output()
-            .unwrap()
-    };
-    let devices = litzd(&["devices"]);
-    assert!(String::from_utf8_lossy(&devices.stdout).contains("Test phone"));
-    let connection = endpoint
-        .connect(address, "litz.local")
-        .unwrap()
-        .await
-        .unwrap();
-    let mut control = Control::new(connection.open_bi().await.unwrap());
-    assert!(matches!(
-        rpc(&mut control, 1, Message::GetState {}).await,
-        Message::Status { .. }
-    ));
-    assert!(matches!(
-        rpc(
-            &mut control,
-            2,
-            Message::Acquire {
-                expected_generation: None
-            }
-        )
-        .await,
-        Message::Ownership { owned: true, .. }
-    ));
-    let mic = Config {
-        stream: Stream::Mic,
-        epoch: 1,
-    };
-    assert!(matches!(
-        rpc(&mut control, 2, Message::Start(mic)).await,
-        Message::Status {
-            running: [Some(_), None],
-            ..
-        }
-    ));
-    let Message::Capabilities {
-        desktop: Some(inventory),
-        ..
-    } = rpc(&mut control, 3, capabilities()).await
-    else {
-        panic!("missing inventory")
-    };
+async fn routes_are_revision_checked_saved_and_do_not_restart_the_agent() {
+    let agent = start("routes", private_routes()).await;
+    let (_connection, mut control) = owner(&agent).await;
+    let microphone = mic(1);
+    let started = status(&mut control, 3, Message::Start(microphone)).await;
+    assert_eq!(started.1, [Some(microphone), None]);
+
+    let inventory = routes(&mut control, 4).await;
     assert!(
         inventory
             .endpoints
@@ -416,367 +531,176 @@ async fn live_routes_are_revision_checked_and_do_not_restart_the_agent() {
         .iter()
         .map(|e| e.name.as_str())
         .collect();
-    names.sort();
+    names.sort_unstable();
     assert_eq!(names, ["test.output", "test.output.two", "test.virtual"]);
     assert_eq!(inventory.effective, Some(Route::Mirror { name: None }));
     assert_eq!(inventory.resolved, None);
-    let route = Route::Mirror {
-        name: Some("test.output".into()),
-    };
-    assert!(
-        matches!(rpc(&mut control, 4, Message::ApplySettings { expected_revision: 0, route: route.clone() }).await, Message::Status { revision: 1, running: [Some(config), None] } if config == mic)
+
+    let output = chosen("test.output");
+    let applied = status(&mut control, 5, apply(0, output.clone())).await;
+    assert_eq!(applied, (1, [Some(microphone), None]));
+    let stale = refused(&mut control, 6, apply(0, Route::PhoneOnly)).await;
+    assert_eq!(stale, Code::RevisionConflict);
+    let ours = refused(&mut control, 7, apply(1, chosen("litz.microphone"))).await;
+    assert_eq!(ours, Code::RouteConflict);
+    let inventory = routes(&mut control, 8).await;
+    assert_eq!((inventory.effective, inventory.revision), (Some(output), 1));
+    let applied = status(&mut control, 9, apply(1, Route::PhoneOnly)).await;
+    assert_eq!(applied, (2, [Some(microphone), None]));
+    assert_eq!(
+        routes(&mut control, 10).await.effective,
+        Some(Route::PhoneOnly)
     );
-    assert!(matches!(
-        rpc(
-            &mut control,
-            5,
-            Message::ApplySettings {
-                expected_revision: 0,
-                route: Route::PhoneOnly
-            }
-        )
-        .await,
-        Message::Error {
-            code: Code::RevisionConflict
-        }
-    ));
-    assert!(matches!(
-        rpc(
-            &mut control,
-            6,
-            Message::ApplySettings {
-                expected_revision: 1,
-                route: Route::Mirror {
-                    name: Some("litz.microphone".into())
-                }
-            }
-        )
-        .await,
-        Message::Error {
-            code: Code::RouteConflict
-        }
-    ));
-    let Message::Capabilities {
-        desktop: Some(inventory),
-        ..
-    } = rpc(&mut control, 7, capabilities()).await
-    else {
-        panic!("missing actual route")
-    };
-    assert_eq!(inventory.effective, Some(route));
-    assert_eq!(inventory.revision, 1);
-    assert!(
-        matches!(rpc(&mut control, 8, Message::ApplySettings { expected_revision: 1, route: Route::PhoneOnly }).await, Message::Status { revision: 2, running: [Some(config), None] } if config == mic)
-    );
-    let Message::Capabilities {
-        desktop: Some(inventory),
-        ..
-    } = rpc(&mut control, 9, capabilities()).await
-    else {
-        panic!("missing phone sink route")
-    };
-    assert_eq!(inventory.effective, Some(Route::PhoneOnly));
-    let playback = Config {
-        stream: Stream::Playback,
-        epoch: 1,
-    };
-    assert!(
-        matches!(rpc(&mut control, 10, Message::Start(playback)).await, Message::Status { running: [Some(config),Some(other)], .. } if config == mic && other == playback)
-    );
-    assert!(matches!(
-        rpc(
-            &mut control,
-            11,
-            Message::ApplySettings {
-                expected_revision: 2,
-                route: Route::Mirror {
-                    name: Some("test.output".into())
-                }
-            }
-        )
-        .await,
-        Message::Error {
-            code: Code::RouteConflict
-        }
-    ));
-    assert!(
-        matches!(rpc(&mut control, 12, Message::GetState {}).await, Message::Status { revision: 2, running: [Some(config),Some(other)] } if config == mic && other == playback)
-    );
-    assert!(
-        matches!(rpc(&mut control, 13, Message::Stop { stream: Stream::Playback }).await, Message::Status { running: [Some(config),None], .. } if config == mic)
-    );
-    assert!(
-        fixture.children[daemon].try_wait().unwrap().is_none(),
-        "agent exited during routing"
-    );
-    let persisted: serde_json::Value =
-        serde_json::from_slice(&fs::read(directory.join("litz/settings.json")).unwrap()).unwrap();
-    assert_eq!(persisted["revision"], 2);
-    assert_eq!(persisted["route"], "PhoneOnly");
-    let settings = litz_core::protocol::VoiceSettings {
+
+    let listening = playback(1);
+    let started = status(&mut control, 11, Message::Start(listening)).await;
+    assert_eq!(started.1, [Some(microphone), Some(listening)]);
+    let busy = refused(&mut control, 12, apply(2, chosen("test.output"))).await;
+    assert_eq!(busy, Code::RouteConflict);
+    let stopped = status(&mut control, 13, stop(Stream::Playback)).await;
+    assert_eq!(stopped, (2, [Some(microphone), None]));
+
+    let voice = litz_core::protocol::VoiceSettings {
         suppression: litz_core::protocol::Suppression::Rnnoise,
         ..Default::default()
     };
-    assert!(matches!(rpc(&mut control, 14, Message::ApplyVoice {
-        expected_revision: 2, voice: settings,
-    }).await, Message::Status { revision: 3, running: [Some(config), None] } if config == mic));
-    assert!(matches!(
-        rpc(
-            &mut control,
-            15,
-            Message::ApplyVoice {
-                expected_revision: 2,
-                voice: settings,
-            }
-        )
-        .await,
-        Message::Error {
-            code: Code::RevisionConflict
-        }
-    ));
-    let set_default = |name: &str| {
-        let value = serde_json::json!({"name": name}).to_string();
-        assert!(
-            Command::new("pw-metadata")
-                .args([
-                    "-n",
-                    "default",
-                    "0",
-                    "default.audio.sink",
-                    &value,
-                    "Spa:String:JSON"
-                ])
-                .env("XDG_RUNTIME_DIR", &directory)
-                .env("PIPEWIRE_RUNTIME_DIR", &directory)
-                .stdout(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
+    let apply_voice = |expected_revision| Message::ApplyVoice {
+        expected_revision,
+        voice,
     };
+    let applied = status(&mut control, 14, apply_voice(2)).await;
+    assert_eq!(applied, (3, [Some(microphone), None]));
+    let stale = refused(&mut control, 15, apply_voice(2)).await;
+    assert_eq!(stale, Code::RevisionConflict);
+
+    let settings = fs::read(agent.state.join("settings.json")).unwrap();
+    let persisted: serde_json::Value = serde_json::from_slice(&settings).unwrap();
+    assert_eq!(persisted["revision"], 3);
+    assert_eq!(persisted["route"], "PhoneOnly");
+    let mut fixture = agent.fixture;
+    assert!(
+        fixture.children[agent.daemon].try_wait().unwrap().is_none(),
+        "agent exited during routing"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires pipewire executable; run in nix develop"]
+async fn the_followed_default_output_is_reported_while_listening() {
+    let agent = start("default", private_routes()).await;
+    let (_connection, mut control) = owner(&agent).await;
+    let set_default = |name| set_default(&agent.directory, "default.audio.sink", name);
     set_default("test.output");
-    assert!(matches!(
-        rpc(
-            &mut control,
-            16,
-            Message::ApplySettings {
-                expected_revision: 3,
-                route: Route::Mirror { name: None }
-            }
-        )
-        .await,
-        Message::Status { revision: 4, .. }
-    ));
-    let playback = Config {
-        stream: Stream::Playback,
-        epoch: 2,
-    };
-    assert!(
-        matches!(rpc(&mut control, 17, Message::Start(playback)).await, Message::Status { running: [Some(a), Some(b)], .. } if a == mic && b == playback)
-    );
-    set_default("test.output.two");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let record =
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), control.read())
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(record.request_id, 0);
-        if let Message::Capabilities {
-            desktop: Some(desktop),
-            ..
-        } = record.message
-        {
-            if desktop.resolved.as_deref() == Some("test.output.two") {
-                assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
-                assert_eq!(desktop.revision, 4);
-                break;
-            }
-        } else {
-            panic!("default output change stopped audio");
-        }
-    }
-    assert!(
-        matches!(rpc(&mut control, 18, Message::GetState {}).await, Message::Status { running: [Some(a), Some(b)], .. } if a == mic && b == playback)
-    );
+    let microphone = mic(1);
+    let listening = playback(1);
+    status(&mut control, 3, Message::Start(microphone)).await;
+    let started = status(&mut control, 4, Message::Start(listening)).await;
+    assert_eq!(started.1, [Some(microphone), Some(listening)]);
     for (name, resolved) in [
+        ("test.output.two", Some("test.output.two")),
         ("missing.output", None),
         ("test.output", Some("test.output")),
     ] {
         set_default(name);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let record = tokio::time::timeout_at(deadline, control.read())
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(record.request_id, 0);
-            let Message::Capabilities {
-                desktop: Some(desktop),
-                ..
-            } = record.message
-            else {
-                panic!("temporary default loss stopped audio");
-            };
-            if desktop.resolved.as_deref() == resolved {
-                assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
-                assert_eq!(desktop.revision, 4);
-                break;
-            }
-        }
+        let desktop = followed(&mut control, resolved).await;
+        assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
+        assert_eq!(
+            desktop.revision, 0,
+            "following an output is not a settings change"
+        );
+        let state_now = status(&mut control, 5, Message::GetState {}).await;
+        assert_eq!(state_now.1, [Some(microphone), Some(listening)]);
     }
-    assert!(
-        matches!(rpc(&mut control, 18, Message::GetState {}).await, Message::Status { running: [Some(a), Some(b)], .. } if a == mic && b == playback)
-    );
-    assert!(matches!(
-        rpc(
-            &mut control,
-            19,
-            Message::Stop {
-                stream: Stream::Playback
-            }
-        )
-        .await,
-        Message::Status { .. }
-    ));
-    let second = rcgen::generate_simple_self_signed(vec!["litz.local".into()]).unwrap();
-    let mut other_endpoint = transport::client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
-    other_endpoint.set_default_client_config(
-        transport::client(
-            cert,
-            second.cert.der().to_vec(),
-            second.signing_key.serialize_der(),
-        )
-        .unwrap(),
-    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires pipewire executable; run in nix develop"]
+async fn a_second_phone_takes_over_only_with_the_current_generation() {
+    let Agent {
+        mut fixture,
+        endpoint,
+        address,
+        cert,
+        state,
+        ..
+    } = start("handoff", private_routes()).await;
+    let (connection, mut control) = connect(&endpoint, address).await;
+    status(&mut control, 1, Message::GetState {}).await;
+    assert!(ownership(&mut control, 1, acquire(None)).await.2);
+    let microphone = mic(1);
+    status(&mut control, 2, Message::Start(microphone)).await;
+
+    let other_endpoint = phone_endpoint(&cert);
     // Avoid fixture bursts hitting the production handshake admission limit.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let provisional = other_endpoint
-        .connect(address, "litz.local")
-        .unwrap()
-        .await
-        .unwrap();
-    enroll(&provisional, &mut fixture).await;
-    let other = other_endpoint
-        .connect(address, "litz.local")
-        .unwrap()
-        .await
-        .unwrap();
-    let mut other_control = Control::new(other.open_bi().await.unwrap());
-    assert!(matches!(
-        rpc(&mut other_control, 1, Message::GetState {}).await,
-        Message::Status { .. }
-    ));
-    let Message::Ownership {
-        generation,
-        owned: false,
-        owner: Some(_),
-    } = rpc(&mut other_control, 2, Message::GetOwnership {}).await
-    else {
-        panic!("owner missing")
-    };
-    assert!(matches!(
-        rpc(
-            &mut other_control,
-            3,
-            Message::Acquire {
-                expected_generation: None
-            }
-        )
-        .await,
-        Message::Ownership { owned: false, .. }
-    ));
-    assert!(matches!(
-        rpc(
-            &mut other_control,
-            4,
-            Message::Acquire {
-                expected_generation: Some(generation - 1)
-            }
-        )
-        .await,
-        Message::Ownership { owned: false, .. }
-    ));
-    assert!(matches!(
-        rpc(&mut control, 14, Message::GetState {}).await,
-        Message::Status {
-            running: [Some(_), None],
-            ..
-        }
-    ));
-    assert!(matches!(
-        rpc(
-            &mut other_control,
-            5,
-            Message::Acquire {
-                expected_generation: Some(generation)
-            }
-        )
-        .await,
-        Message::Ownership { owned: true, .. }
-    ));
-    assert!(matches!(
-        rpc(&mut other_control, 6, Message::Start(mic)).await,
-        Message::Status {
-            running: [Some(_), None],
-            ..
-        }
-    ));
+    enroll(&dial(&other_endpoint, address).await, &mut fixture).await;
+    let (other, mut other_control) = connect(&other_endpoint, address).await;
+    status(&mut other_control, 1, Message::GetState {}).await;
+    let (generation, owner, owned) =
+        ownership(&mut other_control, 1, Message::GetOwnership {}).await;
+    assert!(!owned && owner.is_some());
+    assert!(!ownership(&mut other_control, 2, acquire(None)).await.2);
     assert!(
-        matches!(tokio::time::timeout(Duration::from_secs(3), connection.closed()).await.unwrap(), quinn::ConnectionError::ApplicationClosed(close) if close.error_code == quinn::VarInt::from_u32(0x20))
+        !ownership(&mut other_control, 3, acquire(Some(generation - 1)))
+            .await
+            .2
     );
-    assert!(matches!(
-        rpc(&mut other_control, 7, Message::Release {}).await,
-        Message::Ownership {
-            owner: None,
-            owned: false,
-            ..
-        }
-    ));
-    let reconnected = endpoint
-        .connect(address, "litz.local")
-        .unwrap()
+    let state_now = status(&mut control, 3, Message::GetState {}).await;
+    assert_eq!(state_now.1, [Some(microphone), None]);
+    assert!(
+        ownership(&mut other_control, 4, acquire(Some(generation)))
+            .await
+            .2
+    );
+    let started = status(&mut other_control, 5, Message::Start(microphone)).await;
+    assert_eq!(started.1, [Some(microphone), None]);
+    let closed = tokio::time::timeout(Duration::from_secs(3), connection.closed())
         .await
         .unwrap();
-    let mut reconnected_control = Control::new(reconnected.open_bi().await.unwrap());
-    assert!(matches!(
-        rpc(&mut reconnected_control, 1, Message::GetState {}).await,
-        Message::Status {
-            running: [None, None],
-            ..
-        }
-    ));
+    assert!(
+        matches!(closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == quinn::VarInt::from_u32(0x20))
+    );
+    let (_, owner, owned) = ownership(&mut other_control, 6, Message::Release {}).await;
+    assert!(owner.is_none() && !owned);
+
+    let (_reconnected, mut reconnected_control) = connect(&endpoint, address).await;
+    let idle = status(&mut reconnected_control, 1, Message::GetState {}).await;
+    assert_eq!(idle.1, [None, None]);
     other_control
-        .write(&Record::new(8, Message::Unpair {}))
+        .write(&Record::new(7, Message::Unpair {}))
         .await
         .unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(3), other.closed())
         .await
         .unwrap();
-    let persisted: serde_json::Value =
+    let identity: serde_json::Value =
         serde_json::from_slice(&fs::read(state.join("identity.json")).unwrap()).unwrap();
-    assert_eq!(persisted["trust"]["phones"].as_array().unwrap().len(), 1);
-    let revoked = other_endpoint
-        .connect(address, "litz.local")
-        .unwrap()
-        .await
-        .unwrap();
-    let mut revoked_control = Control::new(revoked.open_bi().await.unwrap());
-    assert!(matches!(
-        rpc(&mut revoked_control, 1, Message::GetState {}).await,
-        Message::Error {
-            code: Code::Unauthorized
-        }
-    ));
-    let forget = litzd(&["forget", "Test phone"]);
+    assert_eq!(identity["trust"]["phones"].as_array().unwrap().len(), 1);
+    let (_revoked, mut revoked_control) = connect(&other_endpoint, address).await;
+    let revoked = refused(&mut revoked_control, 1, Message::GetState {}).await;
+    assert_eq!(revoked, Code::Unauthorized);
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires pipewire executable; run in nix develop"]
+async fn forgetting_a_phone_from_the_command_line_disconnects_it() {
+    let agent = start("forget", private_routes()).await;
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_litzd"))
+            .args(args)
+            .env("XDG_STATE_HOME", &agent.directory)
+            .env("XDG_RUNTIME_DIR", &agent.directory)
+            .output()
+            .unwrap()
+    };
+    let (connection, _control) = owner(&agent).await;
+    assert!(String::from_utf8_lossy(&cli(&["devices"]).stdout).contains("Test phone"));
+    let forget = cli(&["forget", "Test phone"]);
     assert!(forget.status.success(), "{forget:?}");
-    tokio::time::timeout(Duration::from_secs(3), reconnected.closed())
+    tokio::time::timeout(Duration::from_secs(3), connection.closed())
         .await
         .unwrap();
-    let devices = litzd(&["devices"]);
-    assert!(String::from_utf8_lossy(&devices.stdout).contains("No phones are paired"));
-    connection.close(0u8.into(), b"test complete");
+    assert!(String::from_utf8_lossy(&cli(&["devices"]).stdout).contains("No phones are paired"));
 }
 
 const SESSION: &str = r#"
@@ -799,194 +723,123 @@ context.objects = [
 ]
 "#;
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires pipewire and wireplumber executables; run in nix develop"]
-async fn the_default_output_is_followed_without_reopening_the_capture() {
-    let agent = start(
-        "follow",
-        Sound::PipeWire {
-            config: SESSION,
-            wireplumber: true,
-        },
-    )
-    .await;
-    let directory = agent.directory.clone();
-    let tool = |program: &str, args: &[&str]| {
-        assert!(
-            Command::new(program)
-                .args(args)
-                .env("XDG_RUNTIME_DIR", &directory)
-                .env("PIPEWIRE_RUNTIME_DIR", &directory)
-                .stdout(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
-    };
-    let connection = agent
-        .endpoint
-        .connect(agent.address, "litz.local")
-        .unwrap()
-        .await
-        .unwrap();
-    let mut control = Control::new(connection.open_bi().await.unwrap());
-    rpc(&mut control, 1, Message::GetState {}).await;
-    rpc(
-        &mut control,
-        2,
-        Message::Acquire {
-            expected_generation: None,
-        },
-    )
-    .await;
-    let Message::Capabilities {
-        desktop: Some(desktop),
-    } = rpc(&mut control, 3, capabilities()).await
-    else {
-        panic!("missing routes")
-    };
-    assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
-    assert_eq!(desktop.resolved.as_deref(), Some("test.a"));
-    let playback = Config {
-        stream: Stream::Playback,
-        epoch: 1,
-    };
-    assert!(matches!(
-        rpc(&mut control, 4, Message::Start(playback)).await,
-        Message::Status {
-            running: [None, Some(_)],
-            ..
-        }
-    ));
-    let mut player = Command::new("pw-cat")
-        .args([
-            "-p",
-            "--raw",
-            "--format",
-            "f32",
-            "-P",
-            "{ node.linger = true }",
-            "-",
-        ])
-        .env("XDG_RUNTIME_DIR", &directory)
-        .env("PIPEWIRE_RUNTIME_DIR", &directory)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut tone = player.stdin.take().unwrap();
-    std::thread::spawn(move || {
-        let frame: Vec<u8> = (0..480)
-            .flat_map(|_| [0.25f32.to_ne_bytes(), 0.25f32.to_ne_bytes()].concat())
-            .collect();
-        while tone.write_all(&frame).is_ok() {}
-    });
-    let mut fixture = agent.fixture;
-    fixture.children.push(player);
+async fn longest_pause(connection: &quinn::Connection, window: Duration) -> Duration {
+    let mut longest = Duration::ZERO;
+    let mut last = Instant::now();
+    let listened = Instant::now();
+    while listened.elapsed() < window {
+        connection.read_datagram().await.unwrap();
+        longest = longest.max(last.elapsed());
+        last = Instant::now();
+    }
+    longest
+}
 
-    // Waits for the agent to advertise `resolved`, then returns the longest
-    // pause between captured packets around that change.
-    async fn followed(
-        connection: &quinn::Connection,
-        control: &mut Control,
-        resolved: Option<&str>,
-    ) -> Duration {
-        let mut last = Instant::now();
-        let mut longest = Duration::ZERO;
-        let mut reported = false;
-        let mut settle = None;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => panic!("{resolved:?} was not followed"),
-                _ = async { tokio::time::sleep_until(settle.unwrap()).await }, if settle.is_some() => {
-                    return longest;
+/// Waits for the agent to follow `resolved` and returns the longest pause
+/// between captured packets around that change.
+async fn longest_gap(
+    connection: &quinn::Connection,
+    control: &mut Control,
+    resolved: Option<&str>,
+) -> Duration {
+    let mut last = Instant::now();
+    let mut longest = Duration::ZERO;
+    let mut settle = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => panic!("{resolved:?} was not followed"),
+            _ = async { tokio::time::sleep_until(settle.unwrap()).await }, if settle.is_some() => {
+                return longest;
+            }
+            record = control.read() => {
+                let record = record.unwrap();
+                assert_eq!(record.request_id, 0);
+                let Message::Capabilities { desktop: Some(desktop) } = record.message else {
+                    panic!("following the default output stopped listening: {:?}", record.message);
+                };
+                assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
+                if desktop.resolved.as_deref() == resolved {
+                    settle = Some(tokio::time::Instant::now() + Duration::from_millis(500));
                 }
-                record = control.read() => {
-                    let record = record.unwrap();
-                    assert_eq!(record.request_id, 0);
-                    let Message::Capabilities { desktop: Some(desktop) } = record.message else {
-                        panic!("following the default output stopped listening: {:?}", record.message);
-                    };
-                    assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
-                    if desktop.resolved.as_deref() == resolved {
-                        reported = true;
-                        settle = Some(tokio::time::Instant::now() + Duration::from_millis(500));
-                    }
-                }
-                datagram = connection.read_datagram() => {
-                    datagram.unwrap();
-                    if reported || settle.is_none() {
-                        longest = longest.max(last.elapsed());
-                    }
-                    last = Instant::now();
-                }
+            }
+            datagram = connection.read_datagram() => {
+                datagram.unwrap();
+                longest = longest.max(last.elapsed());
+                last = Instant::now();
             }
         }
     }
-    let mut audio = Duration::ZERO;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires pipewire and wireplumber executables; run in nix develop"]
+async fn the_default_output_is_followed_without_reopening_the_capture() {
+    let session = Sound::PipeWire {
+        config: SESSION,
+        wireplumber: true,
+    };
+    let agent = start("follow", session).await;
+    let directory = agent.directory.clone();
+    let (connection, mut control) = owner(&agent).await;
+    let desktop = routes(&mut control, 3).await;
+    assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
+    assert_eq!(desktop.resolved.as_deref(), Some("test.a"));
+    let listening = playback(1);
+    let started = status(&mut control, 4, Message::Start(listening)).await;
+    assert_eq!(started.1, [None, Some(listening)]);
+    let mut player = tool(&directory, "pw-cat")
+        .args(["-p", "--raw", "--format", "f32"])
+        .args(["-P", "{ node.linger = true }", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    play_tone(&mut player);
+    let mut fixture = agent.fixture;
+    fixture.children.push(player);
+
     connection.read_datagram().await.unwrap();
-    let mut last = Instant::now();
-    let listened = Instant::now();
-    while listened.elapsed() < Duration::from_secs(1) {
-        connection.read_datagram().await.unwrap();
-        audio = audio.max(last.elapsed());
-        last = Instant::now();
-    }
+    let audio = longest_pause(&connection, Duration::from_secs(1)).await;
     assert!(
         audio < Duration::from_millis(60),
         "no steady audio: {audio:?}"
     );
-    let switch = |name: &str| {
-        let value = serde_json::json!({ "name": name }).to_string();
-        tool(
-            "pw-metadata",
-            &[
-                "-n",
-                "default",
-                "0",
-                "default.configured.audio.sink",
-                &value,
-                "Spa:String:JSON",
-            ],
-        );
-    };
+    let switch = |name| set_default(&directory, "default.configured.audio.sink", name);
     let sink = |name: &str| {
         let props = format!(
             "{{ factory.name = support.null-audio-sink node.name = {name} media.class = Audio/Sink audio.position = [ FL FR ] object.linger = true priority.session = 2000 }}"
         );
-        tool("pw-cli", &["create-node", "adapter", &props]);
+        run(&directory, "pw-cli", &["create-node", "adapter", &props]);
+    };
+    let brief = |gap: Duration, change: &str| {
+        assert!(
+            gap < Duration::from_millis(150),
+            "{change} paused audio {gap:?}"
+        );
     };
     switch("test.b");
-    let gap = followed(&connection, &mut control, Some("test.b")).await;
-    assert!(
-        gap < Duration::from_millis(150),
-        "switching paused audio {gap:?}"
+    brief(
+        longest_gap(&connection, &mut control, Some("test.b")).await,
+        "switching",
     );
-    tool("pw-cli", &["destroy", "test.b"]);
-    let gap = followed(&connection, &mut control, Some("test.a")).await;
-    assert!(
-        gap < Duration::from_millis(150),
-        "removal paused audio {gap:?}"
+    run(&directory, "pw-cli", &["destroy", "test.b"]);
+    brief(
+        longest_gap(&connection, &mut control, Some("test.a")).await,
+        "removal",
     );
     sink("test.c");
-    let gap = followed(&connection, &mut control, Some("test.c")).await;
-    assert!(
-        gap < Duration::from_millis(150),
-        "a new output paused audio {gap:?}"
+    brief(
+        longest_gap(&connection, &mut control, Some("test.c")).await,
+        "a new output",
     );
-    tool("pw-cli", &["destroy", "test.c"]);
-    followed(&connection, &mut control, Some("test.a")).await;
-    tool("pw-cli", &["destroy", "test.a"]);
-    followed(&connection, &mut control, None).await;
+    run(&directory, "pw-cli", &["destroy", "test.c"]);
+    longest_gap(&connection, &mut control, Some("test.a")).await;
+    run(&directory, "pw-cli", &["destroy", "test.a"]);
+    longest_gap(&connection, &mut control, None).await;
     sink("test.d");
-    followed(&connection, &mut control, Some("test.d")).await;
-    assert!(matches!(
-        rpc(&mut control, 5, Message::GetState {}).await,
-        Message::Status {
-            running: [None, Some(config)],
-            ..
-        } if config == playback
-    ));
+    longest_gap(&connection, &mut control, Some("test.d")).await;
+    let state_now = status(&mut control, 5, Message::GetState {}).await;
+    assert_eq!(state_now.1, [None, Some(listening)]);
     assert!(
         fixture.children[agent.daemon].try_wait().unwrap().is_none(),
         "agent exited while following the default output"
@@ -1005,77 +858,36 @@ load-module module-remap-source source_name=litz.microphone master=litz.micropho
 set-default-sink test.a
 "#;
 
+/// How many `kind` objects named `name` the private PulseAudio lists.
+fn pulse_named(directory: &std::path::Path, kind: &str, name: &str) -> usize {
+    run(directory, "pactl", &["list", "short", kind])
+        .lines()
+        .filter(|line| line.split('\t').nth(1) == Some(name))
+        .count()
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires the pulseaudio executable; run in nix develop"]
-async fn pulseaudio_serves_the_microphone_and_follows_the_default_output() {
-    let agent = start("pulse", Sound::Pulse { script: PULSE }).await;
+async fn pulseaudio_carries_the_phone_voice_to_its_microphone() {
+    let agent = start("pulse-voice", Sound::Pulse { script: PULSE }).await;
     let directory = agent.directory.clone();
-    let pactl = |args: &[&str]| {
-        let output = Command::new("pactl")
-            .args(args)
-            .env("XDG_RUNTIME_DIR", &directory)
-            .env("HOME", &directory)
-            .env_remove("PULSE_SERVER")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "pactl {args:?}: {output:?}");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let named = |kind: &str, name: &str| {
-        pactl(&["list", "short", kind])
-            .lines()
-            .filter(|line| line.split('\t').nth(1) == Some(name))
-            .count()
-    };
-    assert_eq!(named("sources", "litz.microphone"), 1);
-    assert_eq!(named("sinks", "litz.microphone_sink"), 1);
-
-    let connection = agent
-        .endpoint
-        .connect(agent.address, "litz.local")
-        .unwrap()
-        .await
-        .unwrap();
-    let mut control = Control::new(connection.open_bi().await.unwrap());
-    rpc(&mut control, 1, Message::GetState {}).await;
-    rpc(
-        &mut control,
-        2,
-        Message::Acquire {
-            expected_generation: None,
-        },
-    )
-    .await;
-    let Message::Capabilities {
-        desktop: Some(desktop),
-    } = rpc(&mut control, 3, capabilities()).await
-    else {
-        panic!("missing routes")
-    };
+    assert_eq!(pulse_named(&directory, "sources", "litz.microphone"), 1);
+    assert_eq!(pulse_named(&directory, "sinks", "litz.microphone_sink"), 1);
+    let (connection, mut control) = owner(&agent).await;
+    let desktop = routes(&mut control, 3).await;
     assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
     assert_eq!(desktop.resolved.as_deref(), Some("test.a"));
     let mut names: Vec<_> = desktop.endpoints.iter().map(|e| e.name.as_str()).collect();
-    names.sort();
+    names.sort_unstable();
     assert_eq!(names, ["test.a", "test.b", "test.virtual"]);
     assert!(desktop.endpoints.iter().any(|e| e.label == "Output A"));
 
-    let mic = Config {
-        stream: Stream::Mic,
-        epoch: 1,
-    };
-    assert!(matches!(
-        rpc(&mut control, 4, Message::Start(mic)).await,
-        Message::Status {
-            running: [Some(_), None],
-            ..
-        }
-    ));
-    let mut recorder = Command::new("parec")
+    let microphone = mic(1);
+    let started = status(&mut control, 4, Message::Start(microphone)).await;
+    assert_eq!(started.1, [Some(microphone), None]);
+    let mut recorder = tool(&directory, "parec")
         .args(["-d", "litz.microphone", "--raw", "--format=float32le"])
         .args(["--rate=48000", "--channels=1", "--latency-msec=20"])
-        .env("XDG_RUNTIME_DIR", &directory)
-        .env("HOME", &directory)
-        .env_remove("PULSE_SERVER")
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1086,7 +898,7 @@ async fn pulseaudio_serves_the_microphone_and_follows_the_default_output() {
         recorded.read_exact(&mut bytes).unwrap();
         bytes
     });
-    let mut encoder = litz_core::media::codec::Encoder::try_new(mic).unwrap();
+    let mut encoder = litz_core::media::codec::Encoder::try_new(microphone).unwrap();
     let mut packet = [0; litz_core::protocol::MAX_DATAGRAM];
     let mut ticks = tokio::time::interval(Duration::from_millis(10));
     for frame in 0..200 {
@@ -1112,40 +924,38 @@ async fn pulseaudio_serves_the_microphone_and_follows_the_default_output() {
         loudest > 0.2,
         "the phone's voice did not reach litz.microphone: {loudest}"
     );
+}
 
-    let playback = Config {
-        stream: Stream::Playback,
-        epoch: 2,
-    };
-    assert!(matches!(
-        rpc(&mut control, 5, Message::Start(playback)).await,
-        Message::Status {
-            running: [Some(_), Some(_)],
-            ..
-        }
-    ));
-    let mut player = Command::new("pacat")
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires the pulseaudio executable; run in nix develop"]
+async fn pulseaudio_follows_the_default_output_while_listening() {
+    let agent = start("pulse-follow", Sound::Pulse { script: PULSE }).await;
+    let directory = agent.directory.clone();
+    let pactl = |args: &[&str]| run(&directory, "pactl", args);
+    let (connection, mut control) = owner(&agent).await;
+    let listening = playback(1);
+    let started = status(&mut control, 3, Message::Start(listening)).await;
+    assert_eq!(started.1, [None, Some(listening)]);
+    let mut player = tool(&directory, "pacat")
         .args([
             "--raw",
             "--format=float32le",
             "--rate=48000",
             "--channels=2",
         ])
-        .env("XDG_RUNTIME_DIR", &directory)
-        .env("HOME", &directory)
-        .env_remove("PULSE_SERVER")
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut tone = player.stdin.take().unwrap();
-    std::thread::spawn(move || {
-        let frame: Vec<u8> = (0..480)
-            .flat_map(|_| [0.25f32.to_ne_bytes(), 0.25f32.to_ne_bytes()].concat())
-            .collect();
-        while tone.write_all(&frame).is_ok() {}
-    });
+    play_tone(&mut player);
     let mut fixture = agent.fixture;
     fixture.children.push(player);
+    // A null sink sleeps through its first default-latency block (about two
+    // seconds after the server starts) before it renders at the latency the
+    // capture asks for, so the steady flow is measured from the first packet.
+    tokio::time::timeout(Duration::from_secs(3), connection.read_datagram())
+        .await
+        .expect("no computer audio")
+        .unwrap();
     let listened = Instant::now();
     let mut packets = 0;
     while listened.elapsed() < Duration::from_secs(1) {
@@ -1154,125 +964,56 @@ async fn pulseaudio_serves_the_microphone_and_follows_the_default_output() {
     }
     assert!(packets > 50, "no computer audio: {packets} packets");
 
-    async fn pushed(control: &mut Control, resolved: Option<&str>) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let record = tokio::time::timeout_at(deadline, control.read())
-                .await
-                .unwrap_or_else(|_| panic!("{resolved:?} was not followed"))
-                .unwrap();
-            assert_eq!(record.request_id, 0);
-            let Message::Capabilities {
-                desktop: Some(desktop),
-            } = record.message
-            else {
-                panic!("following the default output stopped listening");
-            };
-            if desktop.resolved.as_deref() == resolved {
-                return;
-            }
-        }
-    }
     pactl(&["set-default-sink", "test.b"]);
-    pushed(&mut control, Some("test.b")).await;
-    let started = Instant::now();
+    followed(&mut control, Some("test.b")).await;
+    let moved = Instant::now();
     connection.read_datagram().await.unwrap();
-    assert!(started.elapsed() < Duration::from_millis(150));
+    assert!(moved.elapsed() < Duration::from_millis(150));
     let module = pactl(&["list", "short", "modules"])
         .lines()
         .find(|line| line.contains("sink_name=test.b"))
         .and_then(|line| line.split('\t').next().map(str::to_owned))
         .unwrap();
     pactl(&["unload-module", &module]);
-    pushed(&mut control, Some("test.a")).await;
+    followed(&mut control, Some("test.a")).await;
     pactl(&["set-default-sink", "litz.microphone_sink"]);
-    pushed(&mut control, None).await;
+    followed(&mut control, None).await;
     pactl(&["set-default-sink", "test.a"]);
-    pushed(&mut control, Some("test.a")).await;
-    assert!(matches!(
-        rpc(&mut control, 6, Message::GetState {}).await,
-        Message::Status {
-            running: [Some(_), Some(_)],
-            ..
-        }
-    ));
-    rpc(
-        &mut control,
-        7,
-        Message::Stop {
-            stream: Stream::Playback,
-        },
-    )
-    .await;
+    followed(&mut control, Some("test.a")).await;
+    let state_now = status(&mut control, 4, Message::GetState {}).await;
+    assert_eq!(state_now.1, [None, Some(listening)]);
+}
 
-    assert!(matches!(
-        rpc(
-            &mut control,
-            8,
-            Message::ApplySettings {
-                expected_revision: 0,
-                route: Route::PhoneOnly,
-            }
-        )
-        .await,
-        Message::Status { revision: 1, .. }
-    ));
-    assert_eq!(named("sinks", "litz.speaker"), 1);
-    assert!(matches!(
-        rpc(
-            &mut control,
-            9,
-            Message::ApplySettings {
-                expected_revision: 1,
-                route: Route::PhoneOnly,
-            }
-        )
-        .await,
-        Message::Status { revision: 2, .. }
-    ));
-    assert_eq!(named("sinks", "litz.speaker"), 1);
-    assert!(matches!(
-        rpc(
-            &mut control,
-            10,
-            Message::ApplySettings {
-                expected_revision: 2,
-                route: Route::Mirror {
-                    name: Some("litz.microphone_sink".into())
-                },
-            }
-        )
-        .await,
-        Message::Error {
-            code: Code::RouteConflict
-        }
-    ));
-    let chosen = Route::Mirror {
-        name: Some("test.a".into()),
-    };
-    assert!(matches!(
-        rpc(
-            &mut control,
-            11,
-            Message::ApplySettings {
-                expected_revision: 2,
-                route: chosen.clone(),
-            }
-        )
-        .await,
-        Message::Status { revision: 3, .. }
-    ));
-    assert_eq!(named("sinks", "litz.speaker"), 0);
-    let Message::Capabilities {
-        desktop: Some(desktop),
-    } = rpc(&mut control, 12, capabilities()).await
-    else {
-        panic!("missing routes")
-    };
-    assert_eq!(desktop.effective, Some(chosen));
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires the pulseaudio executable; run in nix develop"]
+async fn pulseaudio_routes_to_the_phone_speaker_and_leaves_nothing_behind() {
+    let agent = start("pulse-speaker", Sound::Pulse { script: PULSE }).await;
+    let directory = agent.directory.clone();
+    let speakers = || pulse_named(&directory, "sinks", "litz.speaker");
+    let (connection, mut control) = owner(&agent).await;
+    assert_eq!(
+        status(&mut control, 3, apply(0, Route::PhoneOnly)).await.0,
+        1
+    );
+    assert_eq!(speakers(), 1);
+    assert_eq!(
+        status(&mut control, 4, apply(1, Route::PhoneOnly)).await.0,
+        2
+    );
+    assert_eq!(speakers(), 1);
+    let ours = refused(&mut control, 5, apply(2, chosen("litz.microphone_sink"))).await;
+    assert_eq!(ours, Code::RouteConflict);
+    assert_eq!(
+        status(&mut control, 6, apply(2, chosen("test.a"))).await.0,
+        3
+    );
+    assert_eq!(speakers(), 0);
+    let desktop = routes(&mut control, 7).await;
+    assert_eq!(desktop.effective, Some(chosen("test.a")));
     assert_eq!(desktop.resolved.as_deref(), Some("test.a"));
 
     connection.close(0u8.into(), b"test complete");
+    let mut fixture = agent.fixture;
     let daemon = &mut fixture.children[agent.daemon];
     assert!(
         Command::new("kill")
@@ -1286,27 +1027,15 @@ async fn pulseaudio_serves_the_microphone_and_follows_the_default_output() {
         assert!(Instant::now() < deadline, "litzd ignored SIGTERM");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        !pactl(&["list", "short", "modules"]).contains("litz."),
-        "litzd left its devices behind"
-    );
+    let modules = run(&directory, "pactl", &["list", "short", "modules"]);
+    assert!(!modules.contains("litz."), "litzd left its devices behind");
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires the pulseaudio executable; run in nix develop"]
 async fn a_second_litzd_leaves_the_running_microphone_alone() {
     let agent = start("pulse-second", Sound::Pulse { script: PULSE }).await;
-    let modules = || {
-        let output = Command::new("pactl")
-            .args(["list", "short", "modules"])
-            .env("XDG_RUNTIME_DIR", &agent.directory)
-            .env("HOME", &agent.directory)
-            .env_remove("PULSE_SERVER")
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let modules = || run(&agent.directory, "pactl", &["list", "short", "modules"]);
     let before = modules();
     assert!(before.contains("litz.microphone"));
     let second = litzd(&agent.directory, &agent.directory)
@@ -1325,14 +1054,7 @@ async fn a_second_litzd_leaves_the_running_microphone_alone() {
 #[ignore = "requires pipewire executable; run in nix develop"]
 async fn an_engine_that_cannot_listen_stops_litzd_with_its_cause() {
     use std::os::unix::fs::PermissionsExt;
-    let agent = start(
-        "busy",
-        Sound::PipeWire {
-            config: ROUTES,
-            wireplumber: false,
-        },
-    )
-    .await;
+    let agent = start("busy", private_routes()).await;
     let other = agent.directory.join("other");
     let state = other.join("litz");
     fs::create_dir_all(&state).unwrap();
