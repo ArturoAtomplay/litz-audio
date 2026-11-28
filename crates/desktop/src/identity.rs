@@ -6,6 +6,11 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const MAX_ENCODED: usize = 32 * 1024;
+/// DPAPI's encryption on Windows makes the stored file larger than the JSON.
+const MAX_STORED: usize = 2 * MAX_ENCODED;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
@@ -31,8 +36,8 @@ impl std::fmt::Display for DurabilityUncertain {
 }
 impl std::error::Error for DurabilityUncertain {}
 
-/// Same-directory rename plus fsync: token consumption and the phone pin form one
-/// transaction, never two separately updated files. No token/private key logging.
+/// Replaces the file in one same-directory rename, then syncs the directory,
+/// so the key and every pinned phone change together or not at all.
 pub fn save(path: &Path, identity: &Identity) -> Result<()> {
     save_with_sync(path, identity, crate::platform::sync_parent)
 }
@@ -43,7 +48,7 @@ fn save_with_sync(
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<()> {
     let encoded = serde_json::to_vec(identity)?;
-    if encoded.len() > 32768 {
+    if encoded.len() > MAX_ENCODED {
         return Err("identity registry is full".into());
     }
     let parent = path.parent().ok_or("identity parent")?;
@@ -51,7 +56,6 @@ fn save_with_sync(
     sync(parent).map_err(DurabilityUncertain)?;
     Ok(())
 }
-/// Commit credentials before delivery, holding the agent lock through both.
 /// The lock held by the litzd that serves phones, or None while another
 /// process holds it.
 pub fn agent_lock(dir: &Path) -> Result<Option<fs::File>> {
@@ -71,11 +75,12 @@ pub fn agent_lock(dir: &Path) -> Result<Option<fs::File>> {
 pub fn load_or_create(path: &Path) -> Result<Identity> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
-            if !crate::platform::private_file(&metadata) || metadata.len() > 65536 {
+            if !crate::platform::private_file(&metadata) || metadata.len() > MAX_STORED as u64 {
                 return Err("identity must be a private regular file".into());
             }
-            let plain = crate::platform::unprotect(&crate::platform::read_limited(path, 65536)?)?;
-            if plain.len() > 32768 {
+            let stored = crate::platform::read_limited(path, MAX_STORED)?;
+            let plain = crate::platform::unprotect(&stored)?;
+            if plain.len() > MAX_ENCODED {
                 return Err("identity too large".into());
             }
             let identity: Identity = serde_json::from_slice(&plain)?;

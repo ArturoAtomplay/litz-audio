@@ -108,7 +108,7 @@ mod tests {
     }
 
     #[test]
-    fn help_recognizes_blank_arguments() {
+    fn each_command_takes_exactly_its_arguments() {
         assert!(matches!(parse_args("--help"), Ok(Command::Help)));
         assert!(matches!(parse_args("-h"), Ok(Command::Help)));
         assert!(matches!(parse_args("--version"), Ok(Command::Version)));
