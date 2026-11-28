@@ -253,6 +253,13 @@ internal fun DevicesApp(
     }
 }
 
+/** How the phone reaches the computer; Tethered is Wi-Fi while a USB tether is up. */
+private enum class Link {
+    Usb,
+    Tethered,
+    Wifi,
+}
+
 @Composable
 private fun ComputerCard(
     computer: SavedComputer,
@@ -268,14 +275,16 @@ private fun ComputerCard(
     val connecting =
         status.state == SessionState.RECONNECTING ||
             (ui.session.pending && !status.connected && (!ui.quiet || nearby != null))
-    val usb by
-        produceState<Boolean?>(null, status.endpoint) {
+    val link by
+        produceState<Link?>(null, status.endpoint) {
+            val subnets = withContext(Dispatchers.IO) { UsbRoutes.subnets() }
             value =
-                status.endpoint?.let { endpoint ->
-                    withContext(Dispatchers.IO) {
-                        UsbRoutes.subnets().any { it.contains(endpoint) }
-                    }
-                } == true
+                when {
+                    status.endpoint?.let { endpoint -> subnets.any { it.contains(endpoint) } } ==
+                        true -> Link.Usb
+                    subnets.isNotEmpty() -> Link.Tethered
+                    else -> Link.Wifi
+                }
         }
     val (line, color) =
         when {
@@ -286,7 +295,8 @@ private fun ComputerCard(
                     MaterialTheme.colorScheme.tertiary
             status.connected ->
                 stringResource(
-                    if (usb == true) R.string.status_connected_usb else R.string.status_connected
+                    if (link == Link.Usb) R.string.status_connected_usb
+                    else R.string.status_connected
                 ) to MaterialTheme.colorScheme.primary
             connecting ->
                 stringResource(R.string.status_connecting) to MaterialTheme.colorScheme.tertiary
@@ -349,7 +359,7 @@ private fun ComputerCard(
                 Canvas(Modifier.size(8.dp)) { drawCircle(color) }
                 Text(line, style = MaterialTheme.typography.bodyMedium)
             }
-            if (status.connected && usb == false) UsbTetherHint()
+            if (status.connected && link == Link.Wifi) UsbTetherHint()
             if (!status.connected && !connecting) {
                 Text(
                     when {
