@@ -585,9 +585,11 @@ impl<'a> Streaming<'a> {
             });
             return Ok(None);
         }
+        let encoder = Encoder::try_new(config)?;
         if self.ports.capture.is_none()
             || self.ports.capture_fault.load(Ordering::Acquire)
             || self.ports.route != self.ports.preferred
+            || !self.activate_capture().await
         {
             self.route_work = Some(RouteWork::Reopen {
                 start: Some((request_id, config)),
@@ -595,7 +597,7 @@ impl<'a> Streaming<'a> {
             });
             return Ok(None);
         }
-        self.start_playback(config).await.map(Some)
+        self.begin_playback(config, encoder).map(Some)
     }
 
     /// An output as the person knows it, for the log.
@@ -619,15 +621,23 @@ impl<'a> Streaming<'a> {
         }
     }
 
-    async fn start_playback(&mut self, config: Config) -> Result<Message> {
-        let encoder = Encoder::try_new(config)?;
+    async fn activate_capture(&mut self) -> bool {
         self.drain_capture();
         self.ports.capture_fault.store(false, Ordering::Release);
-        if capture_active(self.ports, true).await.is_err() {
+        capture_active(self.ports, true).await.is_ok()
+    }
+
+    async fn start_playback(&mut self, config: Config) -> Result<Message> {
+        let encoder = Encoder::try_new(config)?;
+        if !self.activate_capture().await {
             return Ok(Message::Error {
                 code: Code::RouteConflict,
             });
         }
+        self.begin_playback(config, encoder)
+    }
+
+    fn begin_playback(&mut self, config: Config, encoder: Encoder) -> Result<Message> {
         self.encoder = Some(encoder);
         self.captured_frames = 0;
         self.session.start(config).map_err(|_| "start")?;
@@ -1212,6 +1222,44 @@ mod tests {
         assert_eq!(desktop.effective, Some(Route::Mirror { name: None }));
         control.write(&Record::new(2, Message::GetState {})).await?;
         assert!(listening(&reply(&mut control, 2).await?));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn listening_reopens_a_capture_invalidated_while_idle() -> Result<()> {
+        let chosen = Route::Mirror {
+            name: Some("headphones".into()),
+        };
+        let reopened = Arc::new(std::sync::Mutex::new(None));
+        let opened = reopened.clone();
+        let mut ports = ports(audio_thread(move |operation| match operation {
+            CaptureOperation::Active(active, reply) => {
+                let fresh = opened.lock().unwrap().is_some();
+                let _ = reply.send(!active || fresh);
+            }
+            CaptureOperation::Inventory(reply) => drop(reply.send(Ok(Vec::new()))),
+            CaptureOperation::Route(route, reply) => {
+                *opened.lock().unwrap() = Some(route);
+                drop(reply.send(Some(CaptureRoute {
+                    samples: rtrb::RingBuffer::new(1).1,
+                    fault: Arc::default(),
+                    resolved: tokio::sync::watch::channel(Some("headphones".into())).1,
+                })));
+            }
+        }))?;
+        ports.capture = Some(rtrb::RingBuffer::new(1).1);
+        ports.route = Some(chosen.clone());
+        ports.preferred = ports.route.clone();
+        let (_client, mut control) = phone(ports).await?;
+        let playback = Config {
+            stream: Stream::Playback,
+            epoch: 1,
+        };
+        control
+            .write(&Record::new(1, Message::Start(playback)))
+            .await?;
+        assert!(listening(&reply(&mut control, 1).await?));
+        assert_eq!(*reopened.lock().unwrap(), Some(chosen));
         Ok(())
     }
 
