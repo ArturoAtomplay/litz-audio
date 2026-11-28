@@ -29,6 +29,14 @@ impl Request<'_> {
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -108,7 +116,7 @@ mod terminal {
 
 #[cfg(target_os = "linux")]
 mod notification {
-    use super::{APPROVAL_WINDOW, Answer, Future, Request};
+    use super::{APPROVAL_WINDOW, Answer, Future, Request, escape};
     use futures_lite::StreamExt;
     use std::collections::HashMap;
     use std::pin::Pin;
@@ -116,13 +124,6 @@ mod notification {
 
     /// The NotificationClosed reason for a notification the user dismissed.
     const DISMISSED_BY_USER: u32 = 2;
-
-    /// Notification servers may render markup in the body.
-    fn escape(text: &str) -> String {
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-    }
 
     /// `Err` only when no server can show buttons; dismissing the
     /// notification is a refusal.
@@ -142,6 +143,11 @@ mod notification {
         if !capabilities.iter().any(|c| c == "actions") {
             return Err(zbus::Error::Unsupported);
         }
+        let details = if capabilities.iter().any(|c| c == "body-markup") {
+            escape(&request.details())
+        } else {
+            request.details()
+        };
         // One stream keeps bus order: servers send ActionInvoked and then
         // NotificationClosed, and separate streams could see the close first.
         let mut signals = proxy.receive_all_signals().await?;
@@ -154,8 +160,8 @@ mod notification {
                     "Litz Audio",
                     0u32,
                     "audio-input-microphone",
-                    escape(&request.question()),
-                    escape(&request.details()),
+                    request.question(),
+                    details,
                     ["allow", "Allow", "deny", "Deny"].as_slice(),
                     hints,
                     0i32,
@@ -167,32 +173,35 @@ mod notification {
                 let header = message.header();
                 match header.member().map(|member| member.as_str()) {
                     Some("ActionInvoked") => {
-                        let (signal_id, action): (u32, String) = message.body().deserialize()?;
-                        if signal_id == id {
-                            return Ok(if action == "allow" {
+                        if let Ok((signal_id, action)) =
+                            message.body().deserialize::<(u32, String)>()
+                            && signal_id == id
+                        {
+                            return if action == "allow" {
                                 Answer::Allowed
                             } else {
                                 Answer::Declined
-                            });
+                            };
                         }
                     }
                     Some("NotificationClosed") => {
-                        let (signal_id, reason): (u32, u32) = message.body().deserialize()?;
-                        if signal_id == id {
-                            return Ok(if reason == DISMISSED_BY_USER {
+                        if let Ok((signal_id, reason)) = message.body().deserialize::<(u32, u32)>()
+                            && signal_id == id
+                        {
+                            return if reason == DISMISSED_BY_USER {
                                 Answer::Declined
                             } else {
                                 Answer::Unanswered
-                            });
+                            };
                         }
                     }
-                    _ => {}
+                    _ => (),
                 }
             }
-            Ok(Answer::Unanswered)
+            Answer::Unanswered
         };
         tokio::select! {
-            answer = answer => return answer,
+            answer = answer => return Ok(answer),
             _ = tokio::time::sleep(APPROVAL_WINDOW) => {}
             _ = abandoned => {}
         }
@@ -214,10 +223,10 @@ pub async fn approve(request: &Request<'_>, abandoned: impl Future<Output = ()>)
 
 #[cfg(windows)]
 mod toast {
-    use super::{APPROVAL_WINDOW, Answer, Future};
+    use super::{APPROVAL_WINDOW, Answer, Future, escape};
     use std::ffi::c_void;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Mutex, OnceLock};
     use tokio::sync::oneshot;
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
@@ -244,6 +253,7 @@ mod toast {
     const APP_ID: PCWSTR = w!("LitzAudio");
     const ACTIVATOR: GUID = GUID::from_u128(0xBFD99F34_90AE_4D6D_A33A_6EB4D6FCC2A4);
 
+    /// One slot: `Hub::begin_pairing` lets only one prompt be open at a time.
     static PENDING: Mutex<Option<(u64, oneshot::Sender<Result<Answer>>)>> = Mutex::new(None);
 
     fn settle(id: u64, answer: Result<Answer>) {
@@ -389,23 +399,19 @@ mod toast {
         Ok(())
     }
 
-    fn escape(text: &str) -> String {
-        text.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    }
-
     pub async fn ask(
         question: &str,
         details: &str,
         abandoned: impl Future<Output = ()>,
     ) -> Result<Answer> {
-        static REGISTERED: OnceLock<()> = OnceLock::new();
+        static REGISTERED: Mutex<bool> = Mutex::new(false);
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        if REGISTERED.get().is_none() {
-            register()?;
-            let _ = REGISTERED.set(());
+        {
+            let mut registered = REGISTERED.lock().unwrap();
+            if !*registered {
+                register()?;
+                *registered = true;
+            }
         }
         let notifier =
             ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("LitzAudio"))?;
