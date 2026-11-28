@@ -601,11 +601,17 @@ fn sanitize(sample: f32) -> f32 {
         0.0
     }
 }
+/// How often a phone that does not own the audio asks who does.
+const OBSERVE_PERIOD: Duration = Duration::from_secs(1);
+
 struct Connected {
     _endpoint: quinn::Endpoint,
     control: Control,
     media: Box<Media>,
     request: u32,
+    /// Requests that timed out. The computer answers in order, so their late
+    /// replies come before any newer one and are dropped.
+    unanswered: u32,
     epoch: u32,
     revision: u64,
     running: [Option<Config>; 2],
@@ -637,6 +643,10 @@ impl Connected {
             }
             record = self.control.read() => match record? {
                 Record { request_id: 0, message, .. } => self.pushed(message),
+                _ if self.unanswered > 0 => {
+                    self.unanswered -= 1;
+                    Ok(())
+                }
                 _ => Err(Failure::UnexpectedReply.into()),
             }
         }
@@ -667,19 +677,29 @@ impl Connected {
         Ok(())
     }
     async fn rpc(&mut self, message: Message) -> Result<Message> {
+        self.rpc_within(message, Duration::from_secs(5)).await
+    }
+    async fn rpc_within(&mut self, message: Message, limit: Duration) -> Result<Message> {
         self.request = self.request.wrapping_add(1).max(1);
         self.control
             .write(&Record::new(self.request, message))
             .await?;
-        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        let deadline = tokio::time::sleep(limit);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
-                _ = &mut deadline => return Err(Failure::ControlTimeout.into()),
+                _ = &mut deadline => {
+                    self.unanswered += 1;
+                    return Err(Failure::ControlTimeout.into());
+                }
                 record = self.control.read() => {
                     let record = record?;
                     if record.request_id == 0 {
                         self.pushed(record.message)?;
+                        continue;
+                    }
+                    if record.request_id != self.request && self.unanswered > 0 {
+                        self.unanswered -= 1;
                         continue;
                     }
                     if record.request_id != self.request {
@@ -1066,6 +1086,7 @@ async fn connect(identity: &Identity, rms: &Arc<AtomicU32>) -> Result<Box<Connec
         _endpoint: endpoint,
         control,
         request: 0,
+        unanswered: 0,
         epoch: 0,
         revision: 0,
         running: [None, None],
@@ -1277,15 +1298,16 @@ impl Supervisor {
         cancel: &tokio::sync::Notify,
         observe: &mut tokio::time::Interval,
     ) -> Event {
+        // The protocol has no push for ownership changes, so a phone that is
+        // only watching asks the computer who owns the audio, except over a
+        // connection that a handoff is replacing.
+        let observing = self.handoff.is_none() && self.connected.as_ref().is_some_and(|c| !c.owned);
         let handoff = async {
             match &mut self.handoff {
                 Some((_, connecting)) => connecting.await,
                 None => std::future::pending().await,
             }
         };
-        // The protocol has no push for ownership changes, so a phone that is
-        // only watching asks the computer who owns the audio.
-        let observing = self.connected.as_ref().is_some_and(|c| !c.owned);
         let connection = async {
             match &mut self.connected {
                 Some(c) => c.event().await,
@@ -1565,15 +1587,13 @@ impl Supervisor {
         }
     }
 
+    /// Asks who owns the audio. A reply slower than the next ask is useless, and a
+    /// failure is not shown: the connection itself reports when it is lost.
     async fn observe(&mut self) {
         if let Some(c) = self.connected.as_mut()
             && !c.owned
         {
-            self.error = c
-                .rpc(Message::GetOwnership {})
-                .await
-                .err()
-                .map(|e| Failure::of(e.as_ref()));
+            let _ = c.rpc_within(Message::GetOwnership {}, OBSERVE_PERIOD).await;
         }
     }
 
@@ -1656,7 +1676,7 @@ async fn run(
     published: &Published,
 ) {
     let mut supervisor = Supervisor::new(identity, published.level.clone());
-    let mut observe = tokio::time::interval(Duration::from_secs(1));
+    let mut observe = tokio::time::interval(OBSERVE_PERIOD);
     observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     published.offer(supervisor.status());
     loop {
@@ -1805,6 +1825,24 @@ mod tests {
             .await?;
         assert!(matches!(reply, Message::Status { .. }));
         assert!(connected.capture_lost);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_reply_after_its_deadline_breaks_neither_the_next_request_nor_events() -> Result<()> {
+        let (identity, _) = computer()?;
+        let mut connected = connect(&identity, &Arc::default()).await?;
+        let slow = Message::Capabilities { desktop: None };
+        let short = Duration::from_millis(10);
+        assert!(connected.rpc_within(slow.clone(), short).await.is_err());
+        assert!(connected.rpc_within(slow.clone(), short).await.is_err());
+        let reply = connected.rpc(Message::GetState {}).await?;
+        assert!(matches!(reply, Message::Status { .. }));
+        assert_eq!(connected.unanswered, 0);
+        assert!(connected.rpc_within(slow, short).await.is_err());
+        let waited = tokio::time::timeout(Duration::from_millis(200), connected.event()).await;
+        assert!(matches!(waited, Ok(Ok(()))));
+        assert_eq!(connected.unanswered, 0);
         Ok(())
     }
 
