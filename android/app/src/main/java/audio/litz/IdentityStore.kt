@@ -40,17 +40,19 @@ internal class IdentityStore(
         if (!file.baseFile.exists()) return null
         val bytes =
             file.openRead().use {
-                require(it.channel.size() <= 32768) { "Invalid protected identity size" }
+                require(it.channel.size() <= MAX_STORED) { "Invalid protected identity size" }
                 it.readBytes()
             }
-        require(bytes.size in 29..32768) { "Invalid protected identity" }
+        require(bytes.size in IV_BYTES + TAG_BITS / 8 + 1..MAX_STORED) {
+            "Invalid protected identity"
+        }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
             Cipher.DECRYPT_MODE,
             keyProvider(),
-            GCMParameterSpec(128, bytes.copyOfRange(0, 12)),
+            GCMParameterSpec(TAG_BITS, bytes.copyOfRange(0, IV_BYTES)),
         )
-        return cipher.doFinal(bytes.copyOfRange(12, bytes.size))
+        return cipher.doFinal(bytes.copyOfRange(IV_BYTES, bytes.size))
     }
 
     private fun write(registry: ByteArray) {
@@ -92,6 +94,11 @@ internal class IdentityStore(
             registryUpdateAddress(registry(), fingerprint, endpoint)?.also(::write) != null
         }
 }
+
+private const val MAX_STORED = 32768
+/** The GCM nonce Keystore generates, stored before the ciphertext. */
+private const val IV_BYTES = 12
+private const val TAG_BITS = 128
 
 private fun identityKey(): SecretKey {
     val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

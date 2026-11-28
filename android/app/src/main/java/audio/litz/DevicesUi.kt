@@ -178,11 +178,10 @@ internal fun DevicesApp(
                                 forget = forget,
                                 pairAgain = pair,
                             )
-                            MicrophoneCard(ui.settings, status, ui.session, busy, start)
+                            MicrophoneCard(ui.settings, status, busy, start)
                             ListenCard(
                                 ui.settings,
                                 status,
-                                ui.session,
                                 busy,
                                 start,
                                 edit,
@@ -484,8 +483,10 @@ private fun ManualPairDialog(dismiss: () -> Unit, pair: (NearbyComputer) -> Unit
         confirmButton = {
             TextButton(
                 onClick = {
-                    pair(NearbyComputer(name.trim().ifEmpty { defaultName }, "", endpoint!!))
-                    dismiss()
+                    endpoint?.let {
+                        pair(NearbyComputer(name.trim().ifEmpty { defaultName }, "", it))
+                        dismiss()
+                    }
                 },
                 enabled = endpoint != null,
             ) {
@@ -502,7 +503,6 @@ private fun ManualPairDialog(dismiss: () -> Unit, pair: (NearbyComputer) -> Unit
 private fun MicrophoneCard(
     settings: Settings,
     status: Snapshot,
-    session: SessionStatus,
     busy: Boolean,
     start: (Settings) -> Unit,
 ) {
@@ -538,7 +538,6 @@ private fun MicrophoneCard(
 private fun ListenCard(
     settings: Settings,
     status: Snapshot,
-    session: SessionStatus,
     busy: Boolean,
     start: (Settings) -> Unit,
     edit: (Settings) -> Unit,

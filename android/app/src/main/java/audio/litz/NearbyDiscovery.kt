@@ -15,6 +15,11 @@ import java.util.concurrent.Executor
 /** The computer advertises its protocol version over mDNS. */
 internal val PROTOCOL_VERSION: String = protocolVersion().toString()
 
+private val VERSION = Regex("[0-9]{1,3}")
+
+/** A computer's certificate fingerprint as it advertises it: SHA-256 in lowercase hex. */
+internal val FINGERPRINT = Regex("[0-9a-f]{64}")
+
 @Immutable
 internal data class NearbyComputer(
     val name: String,
@@ -253,8 +258,8 @@ internal class NearbyDiscovery(
         val version = info.attributes["v"]?.toString(Charsets.UTF_8)
         val fingerprint = info.attributes["id"]?.toString(Charsets.UTF_8)?.lowercase()
         if (
-            version?.matches(Regex("[0-9]{1,3}")) != true ||
-                fingerprint?.matches(Regex("[0-9a-f]{64}")) != true ||
+            version?.matches(VERSION) != true ||
+                fingerprint?.matches(FINGERPRINT) != true ||
                 info.port !in 1024..65535
         )
             return null

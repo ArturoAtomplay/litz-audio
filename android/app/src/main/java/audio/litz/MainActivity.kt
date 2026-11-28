@@ -47,12 +47,7 @@ class MainActivity : ComponentActivity() {
                         else vm.message(UiText(R.string.message_local_network_needed))
                     }
                 LaunchedEffect(Unit) {
-                    if (
-                        Build.VERSION.SDK_INT >= 37 &&
-                            checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") !=
-                                PackageManager.PERMISSION_GRANTED
-                    )
-                        discoveryPermission.launch("android.permission.ACCESS_LOCAL_NETWORK")
+                    if (needsLocalNetwork()) discoveryPermission.launch(LOCAL_NETWORK)
                     else vm.startDiscovery()
                 }
                 val permissions =
@@ -61,10 +56,7 @@ class MainActivity : ComponentActivity() {
                     ) {
                         val next = pending
                         pending = null
-                        val lan =
-                            Build.VERSION.SDK_INT < 37 ||
-                                checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") ==
-                                    PackageManager.PERMISSION_GRANTED
+                        val lan = !needsLocalNetwork()
                         val mic =
                             next?.mic != true ||
                                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
@@ -86,12 +78,7 @@ class MainActivity : ComponentActivity() {
                                     PackageManager.PERMISSION_GRANTED
                         )
                             add(Manifest.permission.RECORD_AUDIO)
-                        if (
-                            Build.VERSION.SDK_INT >= 37 &&
-                                checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") !=
-                                    PackageManager.PERMISSION_GRANTED
-                        )
-                            add("android.permission.ACCESS_LOCAL_NETWORK")
+                        if (needsLocalNetwork()) add(LOCAL_NETWORK)
                         if (
                             settings != null &&
                                 Build.VERSION.SDK_INT >= 33 &&
@@ -119,12 +106,7 @@ class MainActivity : ComponentActivity() {
                     cancelPair = vm::cancelPair,
                     select = vm::select,
                     refresh = {
-                        if (
-                            Build.VERSION.SDK_INT >= 37 &&
-                                checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK") !=
-                                    PackageManager.PERMISSION_GRANTED
-                        )
-                            discoveryPermission.launch("android.permission.ACCESS_LOCAL_NETWORK")
+                        if (needsLocalNetwork()) discoveryPermission.launch(LOCAL_NETWORK)
                         else vm.refreshDiscovery()
                     },
                     edit = vm::edit,
@@ -138,5 +120,14 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    /** Android 17 asks the person before an app may reach the local network. */
+    private fun needsLocalNetwork() =
+        Build.VERSION.SDK_INT >= 37 &&
+            checkSelfPermission(LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED
+
+    private companion object {
+        const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
     }
 }

@@ -1,45 +1,47 @@
 package audio.litz
 
 import audio.litz.native.mdnsHost
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
+import java.net.SocketTimeoutException
 
 /** Look up a paired desktop on the tether interface, which Android NSD may not browse. */
 internal object UsbMdns {
     fun resolve(fingerprint: String, port: Int, interfaces: List<UsbRoutes.Interface>): String? {
-        if (!fingerprint.matches(Regex("[0-9a-f]{64}")) || port !in 1024..65535) return null
+        if (!fingerprint.matches(FINGERPRINT) || port !in 1024..65535) return null
         val host = mdnsHost(fingerprint) ?: return null
         val question = query(host)
         val group = InetAddress.getByName("224.0.0.251")
         for (usb in interfaces) {
-            runCatching {
-                    MulticastSocket(null).use { socket ->
-                        socket.reuseAddress = true
-                        socket.bind(InetSocketAddress(usb.localAddress, 0))
-                        socket.networkInterface = usb.network
-                        socket.timeToLive = 1
-                        socket.soTimeout = 600
-                        repeat(2) {
-                            socket.send(DatagramPacket(question, question.size, group, 5353))
-                            val until = System.nanoTime() + 600_000_000L
-                            while (System.nanoTime() < until) {
-                                val buffer = ByteArray(1500)
-                                val packet = DatagramPacket(buffer, buffer.size)
-                                try {
-                                    socket.receive(packet)
-                                } catch (_: java.net.SocketTimeoutException) {
-                                    break
-                                }
-                                val address = address(buffer, packet.length, host) ?: continue
-                                val endpoint = "$address:$port"
-                                if (usb.subnet.contains(endpoint)) return endpoint
+            // An interface that cannot send or receive just has no answer; try the next one.
+            try {
+                MulticastSocket(null).use { socket ->
+                    socket.reuseAddress = true
+                    socket.bind(InetSocketAddress(usb.localAddress, 0))
+                    socket.networkInterface = usb.network
+                    socket.timeToLive = 1
+                    socket.soTimeout = 600
+                    repeat(2) {
+                        socket.send(DatagramPacket(question, question.size, group, 5353))
+                        val until = System.nanoTime() + 600_000_000L
+                        while (System.nanoTime() < until) {
+                            val buffer = ByteArray(1500)
+                            val packet = DatagramPacket(buffer, buffer.size)
+                            try {
+                                socket.receive(packet)
+                            } catch (_: SocketTimeoutException) {
+                                break
                             }
+                            val address = address(buffer, packet.length, host) ?: continue
+                            val endpoint = "$address:$port"
+                            if (usb.subnet.contains(endpoint)) return endpoint
                         }
                     }
                 }
-                .onFailure {}
+            } catch (_: IOException) {}
         }
         return null
     }
