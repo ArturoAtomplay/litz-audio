@@ -193,9 +193,8 @@ class SessionService : Service() {
             try {
                 withContext(Dispatchers.IO) {
                     val interfaces = UsbRoutes.interfaces()
-                    val store = IdentityStore(this@SessionService)
-                    val selected = store.selectedFingerprint()
-                    val saved = store.saved().firstOrNull { it.fingerprint == selected }
+                    val stored = IdentityStore(this@SessionService).computers()
+                    val saved = stored.saved.firstOrNull { it.fingerprint == stored.selected }
                     Triple(
                         interfaces,
                         saved,

@@ -82,9 +82,13 @@ internal class IdentityStore(
 
     fun phone(): Identity = registryPhone(registry())
 
-    fun readSelected(): Identity? = phone().takeIf { it.desktop.isNotEmpty() }
+    /** The phone, its saved computers and the selected one, from one decryption. */
+    fun computers(): StoredComputers =
+        registry().let {
+            StoredComputers(registryPhone(it), registrySaved(it), registrySelected(it))
+        }
 
-    fun selectedFingerprint(): String? = registrySelected(registry())
+    fun readSelected(): Identity? = phone().takeIf { it.desktop.isNotEmpty() }
 
     fun forget(fingerprint: String) =
         synchronized(monitor) { write(registryForget(registry(), fingerprint)) }
@@ -94,6 +98,12 @@ internal class IdentityStore(
             registryUpdateAddress(registry(), fingerprint, endpoint)?.also(::write) != null
         }
 }
+
+internal data class StoredComputers(
+    val phone: Identity,
+    val saved: List<SavedComputer>,
+    val selected: String?,
+)
 
 private const val MAX_STORED = 32768
 /** The GCM nonce Keystore generates, stored before the ciphertext. */

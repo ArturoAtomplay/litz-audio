@@ -56,10 +56,11 @@ class IdentityStoreTest {
             val update = pool.submit { b.updateAddress(pin, "192.0.2.3:47165") }
             selection.get(5, TimeUnit.SECONDS)
             update.get(5, TimeUnit.SECONDS)
-            assertEquals(pin, b.selectedFingerprint())
-            assertEquals("192.0.2.3:47165", b.phone().endpoint)
+            val stored = b.computers()
+            assertEquals(pin, stored.selected)
+            assertEquals("192.0.2.3:47165", stored.phone.endpoint)
             b.forget(pin)
-            assertNull(a.selectedFingerprint())
+            assertNull(a.computers().selected)
             assertEquals("Two", a.saved().single().name)
             assertFalse(file().readText().contains("192.0.2"))
         } finally {

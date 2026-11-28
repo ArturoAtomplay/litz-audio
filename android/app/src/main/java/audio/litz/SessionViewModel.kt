@@ -26,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -283,11 +284,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
         )
         viewModelScope.launch {
             try {
+                val stored = async(Dispatchers.IO) { IdentityStore(context).computers() }
                 val preferences = Preferences(context).read()
-                val store = IdentityStore(context)
-                val identity = withContext(Dispatchers.IO) { store.phone() }
-                val saved = withContext(Dispatchers.IO) { store.saved() }
-                val selected = withContext(Dispatchers.IO) { store.selectedFingerprint() }
+                val (identity, saved, selected) = stored.await()
                 mutable.update {
                     it.copy(
                         settings =
