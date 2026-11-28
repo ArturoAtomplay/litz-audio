@@ -61,7 +61,7 @@ pub struct Ports {
     pub wake: Wake,
     pub reset: Arc<AtomicBool>,
     /// The output the person chose. While it is gone, `capture` is `None`.
-    pub route: Option<Route>,
+    pub route: Route,
     /// The chosen output's label, to name it while it is gone.
     pub label: Option<String>,
     pub resolved: Option<Resolved>,
@@ -555,10 +555,15 @@ pub async fn desktop_routes(ports: &mut Ports) -> DesktopRoutes {
     routes(ports, endpoints)
 }
 
-/// Keeps the chosen output's label, to name it while it is gone.
+pub fn find_endpoint<'a>(endpoints: &'a [Endpoint], name: &str) -> Option<&'a Endpoint> {
+    endpoints.iter().find(|endpoint| endpoint.name == name)
+}
+
 pub fn remember_label(ports: &mut Ports, endpoints: &[Endpoint]) {
-    if let Some(Route::Mirror { name: Some(name) }) = &ports.route
-        && let Some(endpoint) = endpoints.iter().find(|endpoint| &endpoint.name == name)
+    if let Some(endpoint) = ports
+        .route
+        .output()
+        .and_then(|name| find_endpoint(endpoints, name))
     {
         ports.label = Some(endpoint.label.clone());
     }
@@ -574,9 +579,10 @@ pub fn listed(inventory: transport::Result<Vec<Endpoint>>, last: Vec<Endpoint>) 
 
 /// A chosen output that is gone stays listed so the phone can name it.
 pub fn routes(ports: &Ports, mut endpoints: Vec<Endpoint>) -> DesktopRoutes {
-    if let Some(Route::Mirror { name: Some(name) }) = &ports.route
-        && !endpoints.iter().any(|endpoint| &endpoint.name == name)
-        && let Some(chosen) = Endpoint::new(name.clone(), ports.label.clone().unwrap_or_default())
+    if let Some(name) = ports.route.output()
+        && find_endpoint(&endpoints, name).is_none()
+        && let Some(chosen) =
+            Endpoint::new(name.to_owned(), ports.label.clone().unwrap_or_default())
     {
         endpoints.truncate(litz_core::protocol::MAX_ENDPOINTS - 1);
         endpoints.push(chosen);
@@ -586,7 +592,7 @@ pub fn routes(ports: &Ports, mut endpoints: Vec<Endpoint>) -> DesktopRoutes {
         platform: crate::audio::PLATFORM.into(),
         name: computer_name(),
         endpoints,
-        effective: ports.route.clone(),
+        effective: Some(ports.route.clone()),
         resolved: ports.output(),
         revision: ports.revision,
         voice: ports.voice,
@@ -607,7 +613,7 @@ pub fn install_capture(ports: &mut Ports, route: Route, next: CaptureRoute) {
     ports.capture = Some(next.samples);
     ports.capture_fault = next.fault;
     ports.resolved = Some(next.resolved);
-    ports.route = Some(route);
+    ports.route = route;
 }
 
 #[cfg(test)]
@@ -628,7 +634,7 @@ mod tests {
             demand: rtrb::RingBuffer::new(1).1,
             wake: Wake::try_new()?,
             reset: Arc::default(),
-            route: None,
+            route: Route::Mirror { name: None },
             label: None,
             resolved: None,
             outputs: Box::leak(Box::new(tokio::sync::watch::channel(()).0)).subscribe(),

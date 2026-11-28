@@ -65,7 +65,7 @@ fn serve(
 ) -> Result<()> {
     let saved = crate::settings::load()?;
     let default_route = Route::Mirror { name: None };
-    let route = route.or(saved.route.as_ref()).or(Some(&default_route));
+    let route = route.or(saved.route.as_ref()).unwrap_or(&default_route);
     let context = pw::context::ContextRc::new(mainloop, None)?;
     let core = context.connect_rc(None)?;
     let loop_clone = mainloop.clone();
@@ -84,23 +84,15 @@ fn serve(
     let (producer, consumer) = pcm::channel();
     let control = Arc::new(Control::default());
     let wake = litz_core::wake::Wake::try_new()?;
-    let mut capture =
-        route.and_then(
-            |route| match super::capture::open(&core, mainloop, route, wake.clone()) {
-                Ok(capture) => Some(capture),
-                Err(error) => {
-                    warning!("capture route unavailable: {error}");
-                    None
-                }
-            },
-        );
+    let mut capture = super::capture::open(&core, mainloop, route, wake.clone())
+        .inspect_err(|error| warning!("capture route unavailable: {error}"))
+        .ok();
     let samples = capture.as_mut().and_then(|c| c.samples.take());
     let capture_fault = capture
         .as_ref()
         .map(|c| c.fault.clone())
         .unwrap_or_default();
     let resolved = capture.as_ref().map(|c| c.resolved.subscribe());
-    let effective = route.cloned();
     let route_core = core.clone();
     let route_loop = mainloop.clone();
     let capture = std::cell::RefCell::new(capture);
@@ -151,8 +143,8 @@ fn serve(
         label: saved
             .label
             .clone()
-            .filter(|_| route == saved.route.as_ref()),
-        route: effective,
+            .filter(|_| saved.route.as_ref() == Some(route)),
+        route: route.clone(),
         resolved,
         outputs,
         revision: saved.revision,

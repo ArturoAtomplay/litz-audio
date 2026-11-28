@@ -332,7 +332,6 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
     let (commands, work) = CommandSender::channel();
     let notify = commands.notifier();
     let reopen = commands.notifier();
-    let effective = Some(route.clone());
     let (outputs_changed, outputs) = tokio::sync::watch::channel(());
     let (mut resolved, output) =
         tokio::sync::watch::channel(capture.as_ref().map(|c| c.id.clone()));
@@ -350,7 +349,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
                 .label
                 .clone()
                 .filter(|_| saved.route.as_ref() == Some(&route)),
-            route: effective,
+            route: route.clone(),
             resolved: Some(output),
             outputs,
             revision: saved.revision,

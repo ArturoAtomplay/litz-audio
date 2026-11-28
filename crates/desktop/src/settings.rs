@@ -7,7 +7,6 @@ use std::path::Path;
 pub struct Settings {
     pub revision: u64,
     pub route: Option<Route>,
-    /// The chosen output's label, to name it while it is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default)]

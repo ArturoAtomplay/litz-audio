@@ -477,7 +477,7 @@ fn serve_connected(
             .label
             .clone()
             .filter(|_| saved.route.as_ref() == Some(&route)),
-        route: Some(route.clone()),
+        route: route.clone(),
         resolved: capture.as_ref().map(|c| c.resolved.subscribe()),
         outputs,
         revision: saved.revision,

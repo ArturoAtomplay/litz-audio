@@ -219,6 +219,15 @@ pub enum Route {
     },
     PhoneOnly,
 }
+impl Route {
+    /// The output this route names, if it names one.
+    pub fn output(&self) -> Option<&str> {
+        match self {
+            Route::Mirror { name: Some(name) } => Some(name),
+            _ => None,
+        }
+    }
+}
 /// Stable backend names only. The inventory is a bounded snapshot, not authority
 /// to use a route: ApplySettings must validate it again against live objects.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

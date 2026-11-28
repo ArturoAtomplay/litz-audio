@@ -2,8 +2,8 @@ use crate::audio::voice::Worker;
 use crate::log::{info, warning};
 use crate::pairing::Hub;
 use crate::server::{
-    CaptureRoute, Pending, Ports, capture_active, desktop_routes, install_capture, inventory,
-    listed, open_capture, remember_label, routes,
+    CaptureRoute, Pending, Ports, capture_active, desktop_routes, find_endpoint, install_capture,
+    inventory, listed, open_capture, remember_label, routes,
 };
 use litz_core::{
     media::{
@@ -106,17 +106,10 @@ async fn route_done(work: &mut RouteWork) -> RouteDone {
     }
 }
 
-fn chosen(ports: &Ports) -> Route {
-    ports.route.clone().unwrap_or(Route::Mirror { name: None })
-}
-
 fn label(route: &Route, endpoints: &[Endpoint]) -> Option<String> {
-    let Route::Mirror { name: Some(name) } = route else {
-        return None;
-    };
-    endpoints
-        .iter()
-        .find(|endpoint| &endpoint.name == name)
+    route
+        .output()
+        .and_then(|name| find_endpoint(endpoints, name))
         .map(|endpoint| endpoint.label.clone())
 }
 
@@ -321,7 +314,7 @@ impl<'a> Streaming<'a> {
         self.advertised.voice_runtime = state;
         self.advertised.voice = self.ports.voice;
         self.advertised.revision = self.ports.revision;
-        self.advertised.effective = self.ports.route.clone();
+        self.advertised.effective = Some(self.ports.route.clone());
         self.advertised.resolved = self.ports.output();
         self.reply(0, self.capabilities()).await
     }
@@ -353,7 +346,7 @@ impl<'a> Streaming<'a> {
                         .revision
                         .checked_add(1)
                         .ok_or("settings revision exhausted")?,
-                    route: self.ports.route.clone(),
+                    route: Some(self.ports.route.clone()),
                     label: self.ports.label.clone(),
                     voice: settings,
                 };
@@ -425,12 +418,11 @@ impl<'a> Streaming<'a> {
     fn listed_again(&self, endpoints: &[Endpoint]) -> bool {
         self.encoder.is_some()
             && self.ports.capture.is_none()
-            && match &self.ports.route {
-                Some(Route::Mirror { name: Some(name) }) => {
-                    endpoints.iter().any(|endpoint| &endpoint.name == name)
-                }
-                _ => true,
-            }
+            && self
+                .ports
+                .route
+                .output()
+                .is_none_or(|name| find_endpoint(endpoints, name).is_some())
     }
 
     async fn route_finished(&mut self, done: RouteDone) -> Result<()> {
@@ -443,9 +435,9 @@ impl<'a> Streaming<'a> {
                 }),
                 RouteDone::Inventory(endpoints),
             ) => {
+                let back = recover && endpoints.as_ref().is_ok_and(|e| self.listed_again(e));
                 let last = std::mem::take(&mut self.advertised.endpoints);
                 let endpoints = listed(endpoints, last);
-                let back = recover && self.listed_again(&endpoints);
                 remember_label(self.ports, &endpoints);
                 self.advertised = routes(self.ports, endpoints);
                 self.advertised.voice_runtime = self.voice_runtime();
@@ -453,7 +445,7 @@ impl<'a> Streaming<'a> {
                 if back {
                     self.route_work = Some(RouteWork::Reopen {
                         start: None,
-                        task: open_capture(self.ports, chosen(self.ports)),
+                        task: open_capture(self.ports, self.ports.route.clone()),
                     });
                 }
                 Ok(())
@@ -473,7 +465,7 @@ impl<'a> Streaming<'a> {
                 self.ports.label = label(&route, &self.advertised.endpoints);
                 install_capture(self.ports, route, next);
                 self.lost = false;
-                info!("output set to {}", self.describe(self.ports.route.as_ref()));
+                info!("output set to {}", self.describe(&self.ports.route));
                 self.ports.revision = self
                     .ports
                     .revision
@@ -485,7 +477,7 @@ impl<'a> Streaming<'a> {
                 self.reply(request_id, self.status()).await
             }
             (Some(RouteWork::Reopen { start, .. }), RouteDone::Reopen(reopened)) => {
-                let route = chosen(self.ports);
+                let route = self.ports.route.clone();
                 match reopened {
                     Ok(Some(next)) => {
                         install_capture(self.ports, route, next);
@@ -493,10 +485,7 @@ impl<'a> Streaming<'a> {
                         self.captured_frames = 0;
                         if start.is_none() {
                             if capture_active(self.ports, true).await.is_ok() {
-                                info!(
-                                    "capturing {} again",
-                                    self.describe(self.ports.route.as_ref())
-                                );
+                                info!("capturing {} again", self.describe(&self.ports.route));
                             } else {
                                 self.drop_capture();
                             }
@@ -601,7 +590,7 @@ impl<'a> Streaming<'a> {
         {
             self.route_work = Some(RouteWork::Reopen {
                 start: Some((request_id, config)),
-                task: open_capture(self.ports, chosen(self.ports)),
+                task: open_capture(self.ports, self.ports.route.clone()),
             });
             return Ok(None);
         }
@@ -609,24 +598,25 @@ impl<'a> Streaming<'a> {
     }
 
     /// An output as the person knows it, for the log.
-    fn describe(&self, route: Option<&Route>) -> String {
+    fn describe(&self, route: &Route) -> String {
         let label = |name: &str| {
-            self.advertised
-                .endpoints
-                .iter()
-                .find(|endpoint| endpoint.name == name)
+            find_endpoint(&self.advertised.endpoints, name)
                 .map(|endpoint| endpoint.label.clone())
-                .or_else(|| self.ports.label.clone())
+                .or_else(|| {
+                    self.ports
+                        .label
+                        .clone()
+                        .filter(|_| self.ports.route.output() == Some(name))
+                })
                 .unwrap_or_else(|| name.to_owned())
         };
         match route {
-            Some(Route::Mirror { name: Some(name) }) => label(name),
-            Some(Route::Mirror { name: None }) => match self.ports.output() {
+            Route::Mirror { name: Some(name) } => label(name),
+            Route::Mirror { name: None } => match self.ports.output() {
                 Some(output) => format!("the default output ({})", label(&output)),
                 None => "the default output".into(),
             },
-            Some(Route::PhoneOnly) => "the Litz Phone Speaker".into(),
-            None => "no output".into(),
+            Route::PhoneOnly => "the Litz Phone Speaker".into(),
         }
     }
 
@@ -651,7 +641,7 @@ impl<'a> Streaming<'a> {
         self.encoder = Some(encoder);
         self.captured_frames = 0;
         self.session.start(config).map_err(|_| "start")?;
-        let output = self.describe(self.ports.route.as_ref());
+        let output = self.describe(&self.ports.route);
         if self.ports.capture.is_some() {
             info!("listening to {output}");
         } else {
@@ -878,7 +868,7 @@ impl<'a> Streaming<'a> {
         if self.encoder.is_some() {
             warning!(
                 "lost {}; listening waits for it",
-                self.describe(self.ports.route.as_ref())
+                self.describe(&self.ports.route)
             );
         }
         self.drop_capture();
@@ -896,7 +886,7 @@ impl<'a> Streaming<'a> {
             if self.encoder.is_some() && self.ports.capture.is_none() {
                 self.route_work = Some(RouteWork::Reopen {
                     start: None,
-                    task: open_capture(self.ports, chosen(self.ports)),
+                    task: open_capture(self.ports, self.ports.route.clone()),
                 });
             }
         }
@@ -997,7 +987,7 @@ mod tests {
             demand: rtrb::RingBuffer::new(8).1,
             wake: litz_core::wake::Wake::try_new()?,
             reset: Arc::default(),
-            route: None,
+            route: Route::Mirror { name: None },
             label: None,
             resolved: None,
             outputs: Box::leak(Box::new(tokio::sync::watch::channel(()).0)).subscribe(),
@@ -1187,7 +1177,7 @@ mod tests {
             }
         }))?;
         ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Some(chosen.clone());
+        ports.route = chosen.clone();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
@@ -1265,7 +1255,7 @@ mod tests {
         let mut ports = ports(headphones(present.clone(), Arc::clone(&opened)))?;
         let (outputs, changed) = tokio::sync::watch::channel(());
         ports.outputs = changed;
-        ports.route = Some(headphones_route());
+        ports.route = headphones_route();
         ports.label = Some("Headphones".into());
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
@@ -1312,7 +1302,7 @@ mod tests {
         let fault = ports.capture_fault.clone();
         let wake = ports.wake.clone();
         ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Some(headphones_route());
+        ports.route = headphones_route();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
@@ -1361,7 +1351,7 @@ mod tests {
         let fault = ports.capture_fault.clone();
         let wake = ports.wake.clone();
         ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Some(headphones_route());
+        ports.route = headphones_route();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
@@ -1398,7 +1388,7 @@ mod tests {
         let mut ports = ports(answering_audio_thread())?;
         let (output, resolved) = tokio::sync::watch::channel(Some("first".into()));
         ports.capture = Some(rtrb::RingBuffer::new(1).1);
-        ports.route = Some(Route::Mirror { name: None });
+        ports.route = Route::Mirror { name: None };
         ports.resolved = Some(resolved);
         let (_client, mut control) = phone(ports).await?;
         control.write(&Record::new(1, Message::GetState {})).await?;
@@ -1424,7 +1414,7 @@ mod tests {
             name: Some("speakers".into()),
         };
         ports.capture = Some(samples);
-        ports.route = Some(chosen.clone());
+        ports.route = chosen.clone();
         let (_client, mut control) = phone(ports).await?;
         let playback = Config {
             stream: Stream::Playback,
