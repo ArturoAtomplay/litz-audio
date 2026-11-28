@@ -337,23 +337,27 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
     let (outputs_changed, outputs) = tokio::sync::watch::channel(());
     let (mut resolved, output) =
         tokio::sync::watch::channel(capture.as_ref().map(|c| c.id.clone()));
+    // While following the default, this loop reopens the device itself and
+    // keeps feeding the same ring, so the capture exists even with no device.
+    let opened = if follow || capture.is_some() {
+        Some(CaptureRoute {
+            samples,
+            fault: fault.clone(),
+            resolved: output,
+        })
+    } else {
+        None
+    };
     let network = crate::server::start(
         claim,
         Ports {
             mic,
             mic_available: mic_available.clone(),
-            capture: (follow || capture.is_some()).then(|| CaptureRoute {
-                samples,
-                fault: fault.clone(),
-                resolved: output,
-            }),
+            capture: opened,
             demand: requests,
             wake: wake.clone(),
             reset: reset.clone(),
-            label: saved
-                .label
-                .clone()
-                .filter(|_| saved.route.as_ref() == Some(&route)),
+            label: saved.label_of(&route),
             route: route.clone(),
             outputs,
             revision: saved.revision,

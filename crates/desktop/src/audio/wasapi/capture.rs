@@ -137,12 +137,8 @@ impl Capture {
             unsafe { self.capture.ReleaseBuffer(frames) }?;
             copied?;
             let at = Instant::now();
-            for bytes in self.bytes[..frames as usize * 8].as_chunks::<8>().0 {
-                let samples = [
-                    f32::from_le_bytes(bytes[..4].try_into().unwrap()),
-                    f32::from_le_bytes(bytes[4..].try_into().unwrap()),
-                ];
-                if output.push(Captured::new(samples, at)).is_err() {
+            for frame in crate::audio::stereo(&self.bytes[..frames as usize * 8]) {
+                if output.push(Captured::new(frame, at)).is_err() {
                     return Ok(());
                 }
             }

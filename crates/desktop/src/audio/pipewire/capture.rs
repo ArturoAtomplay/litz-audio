@@ -384,9 +384,7 @@ fn listen(
             let start = offset.min(bytes.len());
             let end = start.saturating_add(size).min(bytes.len());
             let at = std::time::Instant::now();
-            let (samples, _) = bytes[start..end].as_chunks::<4>();
-            for [left, right] in samples.as_chunks::<2>().0 {
-                let frame = [f32::from_ne_bytes(*left), f32::from_ne_bytes(*right)];
+            for frame in crate::audio::stereo(&bytes[start..end]) {
                 if producer.push(Captured::new(frame, at)).is_err() {
                     break;
                 }

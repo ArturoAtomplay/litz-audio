@@ -111,7 +111,7 @@ fn serve(
         demand: demands,
         wake: wake.clone(),
         reset: control.reset.clone(),
-        label: saved.label.filter(|_| saved.route.as_ref() == Some(&route)),
+        label: saved.label_of(&route),
         route,
         outputs: graph.changes(),
         revision: saved.revision,

@@ -423,30 +423,7 @@ fn serve_connected(
     let wake = Wake::try_new()?;
     let (demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
     let microphone = Microphone::open(server, consumer, control.clone(), demand_tx, wake.clone())?;
-    let changed = Rc::new(Cell::new(false));
-    let on_change = changed.clone();
-    let (outputs_changed, outputs) = tokio::sync::watch::channel(());
-    server
-        .context
-        .set_subscribe_callback(Some(Box::new(move |facility, operation, _| {
-            on_change.set(true);
-            if facility == Some(pulse::context::subscribe::Facility::Sink)
-                && matches!(
-                    operation,
-                    Some(
-                        pulse::context::subscribe::Operation::New
-                            | pulse::context::subscribe::Operation::Removed
-                    )
-                )
-            {
-                outputs_changed.send_replace(());
-            }
-        })));
-    server.context.subscribe(
-        pulse::context::subscribe::InterestMaskSet::SERVER
-            | pulse::context::subscribe::InterestMaskSet::SINK,
-        |_| {},
-    );
+    let (changed, outputs) = subscribe(server);
     let (mut capture, opened) = Capture::open(server, &route, wake.clone())
         .inspect_err(|error| warning!("capture route unavailable: {error}"))
         .ok()
@@ -466,11 +443,8 @@ fn serve_connected(
         demand: demand_rx,
         wake: wake.clone(),
         reset: control.reset.clone(),
-        label: saved
-            .label
-            .clone()
-            .filter(|_| saved.route.as_ref() == Some(&route)),
-        route: route.clone(),
+        label: saved.label_of(&route),
+        route,
         outputs,
         revision: saved.revision,
         voice: saved.voice,
@@ -481,27 +455,14 @@ fn serve_connected(
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
     };
     let network = crate::server::start(claim, ports, || stop(0))?;
-    let result = (|| {
-        while !stopped() {
-            step(&mut server.mainloop, None)?;
-            if !server.healthy() {
-                return Err("PulseAudio connection lost".into());
-            }
-            if !microphone.alive() {
-                return Err("PulseAudio closed the virtual microphone".into());
-            }
-            if changed.replace(false)
-                && let Some(c) = &capture
-            {
-                let default = server.default_sink()?;
-                c.follow(default);
-            }
-            while let Ok((operation, _permit)) = commands.try_recv() {
-                handle(server, &mut capture, operation, &wake)?;
-            }
-        }
-        Ok(())
-    })();
+    let result = pump(
+        server,
+        &microphone,
+        &mut capture,
+        &commands,
+        &changed,
+        &wake,
+    );
     let finished = network.finish();
     if let Some(capture) = capture {
         capture.close(server);
@@ -513,6 +474,58 @@ fn serve_connected(
     result
 }
 
+/// Marks the returned flag on any server change and the receiver whenever a
+/// sink appears or goes away.
+fn subscribe(server: &mut Server) -> (Rc<Cell<bool>>, tokio::sync::watch::Receiver<()>) {
+    use pulse::context::subscribe::{Facility, InterestMaskSet, Operation};
+    let changed = Rc::new(Cell::new(false));
+    let (outputs_changed, outputs) = tokio::sync::watch::channel(());
+    let on_change = changed.clone();
+    server
+        .context
+        .set_subscribe_callback(Some(Box::new(move |facility, operation, _| {
+            on_change.set(true);
+            if facility == Some(Facility::Sink)
+                && matches!(operation, Some(Operation::New | Operation::Removed))
+            {
+                outputs_changed.send_replace(());
+            }
+        })));
+    server
+        .context
+        .subscribe(InterestMaskSet::SERVER | InterestMaskSet::SINK, |_| {});
+    (changed, outputs)
+}
+
+/// Runs the PulseAudio loop until litzd stops or the server fails.
+fn pump(
+    server: &mut Server,
+    microphone: &Microphone,
+    capture: &mut Option<Capture>,
+    commands: &mpsc::Receiver<CaptureCommand>,
+    changed: &Cell<bool>,
+    wake: &Wake,
+) -> Result<()> {
+    while !stopped() {
+        step(&mut server.mainloop, None)?;
+        if !server.healthy() {
+            return Err("PulseAudio connection lost".into());
+        }
+        if !microphone.alive() {
+            return Err("PulseAudio closed the virtual microphone".into());
+        }
+        if changed.replace(false)
+            && let Some(capture) = capture
+        {
+            capture.follow(server.default_sink()?);
+        }
+        while let Ok((operation, _permit)) = commands.try_recv() {
+            handle(server, capture, operation, wake)?;
+        }
+    }
+    Ok(())
+}
+
 fn handle(
     server: &mut Server,
     capture: &mut Option<Capture>,
@@ -521,10 +534,9 @@ fn handle(
 ) -> Result<()> {
     match operation {
         CaptureOperation::Active(active, reply) => {
-            let applied = match capture {
-                Some(c) => c.set_active(server, active).is_ok(),
-                None => false,
-            };
+            let applied = capture
+                .as_mut()
+                .is_some_and(|capture| capture.set_active(server, active).is_ok());
             let _ = reply.send(applied);
         }
         CaptureOperation::Inventory(reply) => {

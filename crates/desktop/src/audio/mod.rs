@@ -73,6 +73,17 @@ impl Captured {
     }
 }
 
+/// The frames of interleaved 32-bit little-endian float stereo, the one
+/// format every capture asks for.
+pub fn stereo(bytes: &[u8]) -> impl Iterator<Item = [f32; 2]> + '_ {
+    let (samples, _) = bytes.as_chunks::<4>();
+    samples
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[left, right]| [f32::from_le_bytes(*left), f32::from_le_bytes(*right)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,5 +97,14 @@ mod tests {
             Captured::new([f32::INFINITY, f32::NEG_INFINITY], at).samples,
             [0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn stereo_reads_little_endian_pairs_and_drops_a_partial_frame() {
+        let bytes: Vec<u8> = [0.5f32, -1.0, 0.25]
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        assert_eq!(stereo(&bytes).collect::<Vec<_>>(), [[0.5, -1.0]]);
     }
 }

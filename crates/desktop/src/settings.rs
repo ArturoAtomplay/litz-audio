@@ -12,6 +12,16 @@ pub struct Settings {
     #[serde(default)]
     pub voice: litz_core::protocol::VoiceSettings,
 }
+impl Settings {
+    /// The saved label names only the saved route.
+    pub fn label_of(&self, route: &Route) -> Option<String> {
+        if self.route.as_ref() == Some(route) {
+            self.label.clone()
+        } else {
+            None
+        }
+    }
+}
 pub fn load() -> Result<Settings, Box<dyn std::error::Error>> {
     read(&crate::identity::directory()?.join("settings.json"))
 }

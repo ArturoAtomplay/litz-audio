@@ -155,10 +155,8 @@ impl Capture {
                     PeekResult::Empty => break,
                     PeekResult::Hole(_) => {}
                     PeekResult::Data(bytes) if !muted.get() => {
-                        for frame in bytes.as_chunks::<8>().0 {
-                            let left = f32::from_ne_bytes(frame[..4].try_into().unwrap());
-                            let right = f32::from_ne_bytes(frame[4..].try_into().unwrap());
-                            if producer.push(Captured::new([left, right], at)).is_err() {
+                        for frame in crate::audio::stereo(bytes) {
+                            if producer.push(Captured::new(frame, at)).is_err() {
                                 break;
                             }
                         }

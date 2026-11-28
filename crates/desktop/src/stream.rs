@@ -465,7 +465,7 @@ impl<'a> Streaming<'a> {
                 self.ports.label = label(&route, &self.advertised.endpoints);
                 install_capture(self.ports, route, next);
                 self.lost = false;
-                info!("output set to {}", self.describe(&self.ports.route));
+                info!("output set to {}", self.describe());
                 self.ports.revision = self
                     .ports
                     .revision
@@ -485,7 +485,7 @@ impl<'a> Streaming<'a> {
                         self.captured_frames = 0;
                         if start.is_none() {
                             if capture_active(self.ports, true).await.is_ok() {
-                                info!("capturing {} again", self.describe(&self.ports.route));
+                                info!("capturing {} again", self.describe());
                             } else {
                                 self.drop_capture();
                             }
@@ -603,23 +603,19 @@ impl<'a> Streaming<'a> {
         self.begin_playback(config, encoder).map(Some)
     }
 
-    /// An output as the person knows it, for the log.
-    fn describe(&self, route: &Route) -> String {
-        let label = |name: &str| {
-            find_endpoint(&self.advertised.endpoints, name)
-                .map(|endpoint| endpoint.label.clone())
-                .or_else(|| {
-                    self.ports
-                        .label
-                        .clone()
-                        .filter(|_| self.ports.route.output() == Some(name))
-                })
-                .unwrap_or_else(|| name.to_owned())
+    /// The chosen output as the person knows it, for the log.
+    fn describe(&self) -> String {
+        let listed = |name: &str| {
+            find_endpoint(&self.advertised.endpoints, name).map(|endpoint| endpoint.label.clone())
         };
-        match route {
-            Route::Mirror { name: Some(name) } => label(name),
+        match &self.ports.route {
+            Route::Mirror { name: Some(name) } => listed(name)
+                .or_else(|| self.ports.label.clone())
+                .unwrap_or_else(|| name.clone()),
             Route::Mirror { name: None } => match self.ports.output() {
-                Some(output) => format!("the default output ({})", label(&output)),
+                Some(output) => {
+                    format!("the default output ({})", listed(&output).unwrap_or(output))
+                }
                 None => "the default output".into(),
             },
             Route::PhoneOnly => "the Litz Phone Speaker".into(),
@@ -649,7 +645,7 @@ impl<'a> Streaming<'a> {
         self.encoder = Some(encoder);
         self.captured_frames = 0;
         self.session.start(config).map_err(|_| "start")?;
-        let output = self.describe(&self.ports.route);
+        let output = self.describe();
         if self.ports.capture.is_some() {
             info!("listening to {output}");
         } else {
@@ -877,10 +873,7 @@ impl<'a> Streaming<'a> {
 
     fn lose_capture(&mut self) {
         if self.encoder.is_some() {
-            warning!(
-                "lost {}; listening waits for it",
-                self.describe(&self.ports.route)
-            );
+            warning!("lost {}; listening waits for it", self.describe());
         }
         self.drop_capture();
         self.lost = true;
