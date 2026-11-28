@@ -990,6 +990,7 @@ impl Connected {
             return Err(Failure::UnexpectedReply.into());
         };
         self.media.encoder = Some(Encoder::try_new(config)?);
+        self.media.last_capture_at = Instant::now();
         Ok(())
     }
 
