@@ -39,10 +39,10 @@ pub fn run(
     {
         if !tone && pulse::serves_audio() {
             crate::log::info!("using PulseAudio");
-            return pulse::run(&claim, route);
+            return pulse::run(&claim, route.as_ref());
         }
         crate::log::info!("using PipeWire");
-        pipewire::run(&claim, tone, route)
+        pipewire::run(&claim, tone, route.as_ref())
     }
     #[cfg(windows)]
     wasapi::run(&claim, tone, route)

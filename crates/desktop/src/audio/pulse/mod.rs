@@ -351,7 +351,7 @@ fn stopped() -> bool {
     STOPPED.load(Ordering::Acquire)
 }
 
-pub fn run(claim: &crate::server::Claim, route: Option<Route>) -> Result<()> {
+pub fn run(claim: &crate::server::Claim, route: Option<&Route>) -> Result<()> {
     let stop_wake = Wake::try_new()?;
     STOP_WAKE.store(stop_wake.as_raw_fd(), Ordering::Release);
     for signal in [libc::SIGTERM, libc::SIGINT] {
@@ -367,7 +367,7 @@ pub fn run(claim: &crate::server::Claim, route: Option<Route>) -> Result<()> {
     let mut backoff = Backoff::default();
     loop {
         let started = Instant::now();
-        let served = serve(claim, route.as_ref(), &stop_wake);
+        let served = serve(claim, route, &stop_wake);
         if stopped() {
             return served;
         }
@@ -408,14 +408,14 @@ fn serve(claim: &crate::server::Claim, route: Option<&Route>, stop_wake: &Wake) 
         pulse::mainloop::events::io::FlagSet::INPUT,
         Box::new(move |_, _, _| drained.drain()),
     );
-    serve_connected(claim, &mut server, route, saved)
+    serve_connected(claim, &mut server, route, &saved)
 }
 
 fn serve_connected(
     claim: &crate::server::Claim,
     server: &mut Server,
     route: Route,
-    saved: crate::settings::Settings,
+    saved: &crate::settings::Settings,
 ) -> Result<()> {
     server.remove_stale()?;
     let (producer, consumer) = pcm::channel();

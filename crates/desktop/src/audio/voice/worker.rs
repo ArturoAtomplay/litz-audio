@@ -615,13 +615,8 @@ impl Worker {
             return Ok(());
         }
         if self.disabled {
-            if self
-                .restarting
-                .as_ref()
-                .is_some_and(|task| task.is_finished())
-            {
-                let result = self.restarting.take().unwrap().await;
-                if let Ok(Ok(mut next)) = result {
+            if let Some(task) = self.restarting.take_if(|task| task.is_finished()) {
+                if let Ok(Ok(mut next)) = task.await {
                     next.transition_from(self);
                     next.history = self.history.clone();
                     *self = next;

@@ -10,6 +10,7 @@ use litz_core::{
         codec::Encoder,
         receiver::{CHUNK, Receiver},
     },
+    optional,
     pcm::PcmProducer,
     protocol::{
         Code, Config, DesktopRoutes, Endpoint, FRAME, MAX_DATAGRAM, Message, Record, Route, Stream,
@@ -207,8 +208,9 @@ impl<'a> Streaming<'a> {
         loop {
             tokio::select! {
                 biased;
-                prepared = async { (&mut self.mic_start.as_mut().unwrap().worker).await },
-                    if self.mic_start.is_some() => self.mic_ready(prepared).await?,
+                prepared = optional(self.mic_start.as_mut().map(|start| &mut start.worker)) => {
+                    self.mic_ready(prepared).await?;
+                }
                 changed = async { self.ports.outputs.changed().await },
                     if self.route_work.is_none() => {
                     changed.map_err(|_| "audio loop closed")?;
@@ -218,15 +220,15 @@ impl<'a> Streaming<'a> {
                         task: inventory(self.ports),
                     });
                 }
-                step = async { next_step(self.voice_change.as_mut().unwrap()).await },
-                    if self.voice_change.is_some() => self.voice_step(step).await?,
-                done = async { route_done(self.route_work.as_mut().unwrap()).await },
-                    if self.route_work.is_some() => {
-                        self.route_finished(done).await?;
-                        self.recover_capture();
-                    }
-                moved = async { self.ports.capture.as_mut().unwrap().resolved.changed().await },
-                    if self.ports.capture.is_some() && self.route_work.is_none() => {
+                step = optional(self.voice_change.as_mut().map(next_step)) => {
+                    self.voice_step(step).await?;
+                }
+                done = optional(self.route_work.as_mut().map(route_done)) => {
+                    self.route_finished(done).await?;
+                    self.recover_capture();
+                }
+                moved = optional(self.ports.capture.as_mut().map(|c| c.resolved.changed())),
+                    if self.route_work.is_none() => {
                         self.output_moved(moved.is_ok());
                     }
                 request = self.control.read(), if self.route_work.is_none() => {

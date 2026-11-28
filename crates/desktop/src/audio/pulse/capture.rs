@@ -153,7 +153,6 @@ impl Capture {
             while let Ok(peeked) = stream.peek() {
                 match peeked {
                     PeekResult::Empty => break,
-                    PeekResult::Hole(_) => {}
                     PeekResult::Data(bytes) if !muted.get() => {
                         for frame in crate::audio::stereo(bytes) {
                             if producer.push(Captured::new(frame, at)).is_err() {
@@ -161,7 +160,7 @@ impl Capture {
                             }
                         }
                     }
-                    PeekResult::Data(_) => {}
+                    PeekResult::Hole(_) | PeekResult::Data(_) => (),
                 }
                 if stream.discard().is_err() {
                     break;

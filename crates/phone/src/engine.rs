@@ -468,7 +468,7 @@ impl Media {
                 }
                 self.handoffs().await?;
             }
-            ready = async { self.audio.as_ref().unwrap().wake.wait().await }, if self.audio.is_some() => {
+            ready = litz_core::optional(self.audio.as_ref().map(|audio| audio.wake.wait())) => {
                 ready?;
                 self.handoffs().await?;
             }

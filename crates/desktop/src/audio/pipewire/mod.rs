@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Result<()> {
+pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<&Route>) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let stopped = Rc::new(Cell::new(false));
@@ -40,7 +40,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
     let mut backoff = Backoff::default();
     while !stopped.get() {
         let started = Instant::now();
-        let served = serve(claim, &mainloop, &stopped, tone, route.as_ref());
+        let served = serve(claim, &mainloop, &stopped, tone, route);
         if stopped.get() {
             return served;
         }

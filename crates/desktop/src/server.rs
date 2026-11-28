@@ -301,9 +301,8 @@ fn ended(c: &quinn::Connection, result: &transport::Result<()>) -> String {
             "the phone closed the connection".into()
         }
         (Some(quinn::ConnectionError::TimedOut), _) => "the phone stopped answering".into(),
-        (Some(quinn::ConnectionError::LocallyClosed), Err(error)) => error.to_string(),
+        (Some(quinn::ConnectionError::LocallyClosed) | None, Err(error)) => error.to_string(),
         (Some(reason), _) => reason.to_string(),
-        (None, Err(error)) => error.to_string(),
     }
 }
 
@@ -330,12 +329,11 @@ async fn serve_phone(
             return Err("forgotten; pair again".into());
         }
         let message = match request.message {
-            Message::GetOwnership {} => hub.status(c),
+            Message::GetOwnership {} | Message::Release {} => hub.status(c),
             Message::GetState {} => Message::Status {
                 revision: 0,
                 running: [None; 2],
             },
-            Message::Release {} => hub.status(c),
             Message::Capabilities { .. } => {
                 let desktop = if let Ok(mut available) = ports.try_lock() {
                     Some(desktop_routes(&mut available).await)
@@ -363,7 +361,7 @@ async fn serve_phone(
                     let result = crate::stream::run(c, control, &mut audio, hub).await;
                     audio.reset.store(true, Ordering::Release);
                     if audio.capture.is_some() {
-                        let _ = capture_active(&mut audio, false).await;
+                        let _ = capture_active(&audio, false).await;
                     }
                     hub.release(c);
                     drop(audio);
@@ -523,25 +521,22 @@ fn command<T: Send + 'static>(
     })
 }
 
-fn set_capture_active(ports: &Ports, active: bool) -> Pending<()> {
+pub fn capture_active(ports: &Ports, active: bool) -> Pending<()> {
+    let present = ports.capture.is_some();
     let applied = command(
         ports,
         move |tx| CaptureOperation::Active(active, tx),
         Duration::from_secs(2),
     );
     Box::pin(async move {
+        if !present {
+            return Err("capture route unavailable".into());
+        }
         if !applied.await? {
             return Err("capture activation failed".into());
         }
         Ok(())
     })
-}
-
-pub async fn capture_active(ports: &mut Ports, active: bool) -> transport::Result<()> {
-    if ports.capture.is_none() {
-        return Err("capture route unavailable".into());
-    }
-    set_capture_active(ports, active).await
 }
 
 pub fn inventory(ports: &Ports) -> Pending<Vec<Endpoint>> {
