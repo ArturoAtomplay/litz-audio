@@ -619,7 +619,6 @@ impl<'a> Streaming<'a> {
                 }
                 None => "the default output".into(),
             },
-            Route::PhoneOnly => "the Litz Phone Speaker".into(),
         }
     }
 
@@ -1238,7 +1237,6 @@ mod tests {
                     Route::Mirror { name: Some(name) } => {
                         present.load(Ordering::Acquire).then(|| name.clone())
                     }
-                    Route::PhoneOnly => None,
                 };
                 drop(reply.send(resolved.map(|resolved| capture(Some(&resolved)))));
             }

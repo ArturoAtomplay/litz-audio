@@ -34,7 +34,6 @@ struct Sink {
 enum Target {
     Follow,
     Sink(u32),
-    Speaker,
 }
 
 /// The capture the graph reports to: its output as it moves, and a fault
@@ -182,7 +181,6 @@ impl Graph {
     fn target(&self, route: &Route) -> Result<(Target, Option<String>)> {
         let state = self.state.borrow();
         Ok(match route {
-            Route::PhoneOnly => (Target::Speaker, None),
             Route::Mirror { name: None } => (Target::Follow, state.followed()),
             Route::Mirror { name: Some(name) } => {
                 let id = state
@@ -289,12 +287,10 @@ pub fn open(
     let fault = Arc::new(AtomicBool::new(false));
     let (producer, samples) = rtrb::RingBuffer::new(CAPACITY);
     let listener = listen(&stream, producer, fault.clone(), wake.clone())?;
-    let mut flags = pw::stream::StreamFlags::MAP_BUFFERS
+    let flags = pw::stream::StreamFlags::MAP_BUFFERS
         | pw::stream::StreamFlags::RT_PROCESS
-        | pw::stream::StreamFlags::INACTIVE;
-    if !matches!(target, Target::Speaker) {
-        flags |= pw::stream::StreamFlags::AUTOCONNECT;
-    }
+        | pw::stream::StreamFlags::INACTIVE
+        | pw::stream::StreamFlags::AUTOCONNECT;
     let format = super::format(&[
         spa::sys::SPA_AUDIO_CHANNEL_FL,
         spa::sys::SPA_AUDIO_CHANNEL_FR,
@@ -327,14 +323,6 @@ fn properties(route: &Route) -> pw::properties::PropertiesBox {
         "node.latency" => "512/48000", "node.pause-on-idle" => "true",
     };
     match route {
-        Route::PhoneOnly => {
-            props.insert("node.name", "litz.speaker");
-            props.insert("node.description", "Litz Phone Speaker");
-            props.insert("media.class", "Audio/Sink");
-            props.insert("media.category", "Playback");
-            props.insert("node.virtual", "true");
-            props.insert("node.autoconnect", "false");
-        }
         // WirePlumber links a stream without a target to the default sink,
         // moves it when the default changes, and with node.linger waits for
         // a sink instead of failing the stream while there is none.

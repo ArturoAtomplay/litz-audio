@@ -218,15 +218,12 @@ pub enum Route {
         #[serde(deserialize_with = "bounds::optional_text::<_, MAX_ENDPOINT_TEXT>")]
         name: Option<String>,
     },
-    PhoneOnly,
 }
 impl Route {
     /// The output this route names, if it names one.
     pub fn output(&self) -> Option<&str> {
-        match self {
-            Route::Mirror { name: Some(name) } => Some(name),
-            _ => None,
-        }
+        let Route::Mirror { name } = self;
+        name.as_deref()
     }
 }
 /// Stable backend names only. The inventory is a bounded snapshot, not authority

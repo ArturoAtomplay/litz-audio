@@ -530,11 +530,15 @@ mod tests {
             // SAFETY: the test holds the signal open across the check.
             unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(signal.0, 0) == 0 }
         };
+        let missing = Route::Mirror {
+            name: Some("no such output".into()),
+        };
         let (prepared, ready) = mpsc::sync_channel(4);
         let prepared = Handoff {
             ready: prepared,
             signal: signal.clone(),
         };
+        let initial = missing.clone();
         let devices = std::thread::spawn(move || {
             serve_devices(
                 work,
@@ -542,7 +546,7 @@ mod tests {
                 prepared,
                 Arc::new(AtomicBool::new(true)),
                 tokio::sync::watch::channel(()).0,
-                Route::PhoneOnly,
+                initial,
                 None,
             )
         });
@@ -559,7 +563,7 @@ mod tests {
         let (opened, _route) = tokio::sync::oneshot::channel();
         commands
             .send((
-                CaptureOperation::Route(Route::PhoneOnly, opened),
+                CaptureOperation::Route(missing, opened),
                 slots.try_acquire_owned().unwrap(),
             ))
             .unwrap();

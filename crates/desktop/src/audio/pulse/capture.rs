@@ -1,4 +1,4 @@
-use super::{MIC_SINK, Result, SPEAKER, Server};
+use super::{MIC_SINK, Result, Server};
 use crate::audio::{CAPACITY, Captured};
 use crate::server::CaptureRoute;
 use libpulse_binding as pulse;
@@ -54,7 +54,6 @@ pub fn outputs(server: &mut Server) -> Result<Vec<Endpoint>> {
 
 pub struct Capture {
     stream: Rc<RefCell<Stream>>,
-    module: Option<u32>,
     follows: bool,
     /// Set while the default output is Litz's own microphone sink, which
     /// would send the phone's voice back to its speaker.
@@ -66,19 +65,7 @@ pub struct Capture {
 impl Capture {
     pub fn open(server: &mut Server, route: &Route, wake: Wake) -> Result<(Self, CaptureRoute)> {
         let (resolved, _) = tokio::sync::watch::channel(None);
-        let mut module = None;
         let device = match route {
-            Route::PhoneOnly => {
-                module = Some(server.load(
-                    "module-null-sink",
-                    &format!(
-                        "sink_name={SPEAKER} format=float32le rate={} channels=2 \
-                         sink_properties='device.description=\"Litz Phone Speaker\"'",
-                        litz_core::pcm::RATE
-                    ),
-                )?);
-                format!("{SPEAKER}.monitor")
-            }
             Route::Mirror { name: None } => "@DEFAULT_MONITOR@".into(),
             Route::Mirror { name: Some(name) } => {
                 let sink = sinks(server)?
@@ -97,14 +84,10 @@ impl Capture {
         };
         let Some(stream) = Stream::new(&mut server.context, "Litz Playback Capture", &spec, None)
         else {
-            if let Some(module) = module {
-                server.unload(module);
-            }
             return Err("PulseAudio capture stream".into());
         };
         let mut capture = Self {
             stream: Rc::new(RefCell::new(stream)),
-            module,
             follows,
             muted: Rc::default(),
             fault: Arc::default(),
@@ -126,7 +109,7 @@ impl Capture {
                 Ok((capture, route))
             }
             Err(error) => {
-                capture.close(server);
+                capture.close();
                 server.finish();
                 Err(error)
             }
@@ -218,10 +201,6 @@ impl Capture {
         });
     }
 
-    pub fn is_speaker(&self) -> bool {
-        self.module.is_some()
-    }
-
     pub fn set_active(&mut self, server: &mut Server, active: bool) -> Result<()> {
         let stream = self.stream.clone();
         let applied = server.wait(move |_, answer| {
@@ -240,14 +219,10 @@ impl Capture {
         }
     }
 
-    pub fn close(self, server: &mut Server) {
+    pub fn close(self) {
         let mut stream = self.stream.borrow_mut();
         stream.set_read_callback(None);
         stream.set_state_callback(None);
         let _ = stream.disconnect();
-        drop(stream);
-        if let Some(module) = self.module {
-            server.unload(module);
-        }
     }
 }

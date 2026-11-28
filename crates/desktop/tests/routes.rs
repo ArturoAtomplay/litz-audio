@@ -539,18 +539,16 @@ async fn routes_are_revision_checked_saved_and_do_not_restart_the_agent() {
     let output = chosen("test.output");
     let applied = status(&mut control, 5, apply(0, output.clone())).await;
     assert_eq!(applied, (1, [Some(microphone), None]));
-    let stale = refused(&mut control, 6, apply(0, Route::PhoneOnly)).await;
+    let stale = refused(&mut control, 6, apply(0, chosen("test.output.two"))).await;
     assert_eq!(stale, Code::RevisionConflict);
     let ours = refused(&mut control, 7, apply(1, chosen("litz.microphone"))).await;
     assert_eq!(ours, Code::RouteConflict);
     let inventory = routes(&mut control, 8).await;
     assert_eq!((inventory.effective, inventory.revision), (Some(output), 1));
-    let applied = status(&mut control, 9, apply(1, Route::PhoneOnly)).await;
+    let two = chosen("test.output.two");
+    let applied = status(&mut control, 9, apply(1, two.clone())).await;
     assert_eq!(applied, (2, [Some(microphone), None]));
-    assert_eq!(
-        routes(&mut control, 10).await.effective,
-        Some(Route::PhoneOnly)
-    );
+    assert_eq!(routes(&mut control, 10).await.effective, Some(two));
 
     let listening = playback(1);
     let started = status(&mut control, 11, Message::Start(listening)).await;
@@ -576,7 +574,7 @@ async fn routes_are_revision_checked_saved_and_do_not_restart_the_agent() {
     let settings = fs::read(agent.state.join("settings.json")).unwrap();
     let persisted: serde_json::Value = serde_json::from_slice(&settings).unwrap();
     assert_eq!(persisted["revision"], 3);
-    assert_eq!(persisted["route"], "PhoneOnly");
+    assert_eq!(persisted["route"]["Mirror"]["name"], "test.output.two");
     let mut fixture = agent.fixture;
     assert!(
         fixture.children[agent.daemon].try_wait().unwrap().is_none(),
@@ -986,29 +984,17 @@ async fn pulseaudio_follows_the_default_output_while_listening() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires the pulseaudio executable; run in nix develop"]
-async fn pulseaudio_routes_to_the_phone_speaker_and_leaves_nothing_behind() {
-    let agent = start("pulse-speaker", Sound::Pulse { script: PULSE }).await;
+async fn pulseaudio_refuses_its_own_sink_and_leaves_nothing_behind() {
+    let agent = start("pulse-own", Sound::Pulse { script: PULSE }).await;
     let directory = agent.directory.clone();
-    let speakers = || pulse_named(&directory, "sinks", "litz.speaker");
     let (connection, mut control) = owner(&agent).await;
-    assert_eq!(
-        status(&mut control, 3, apply(0, Route::PhoneOnly)).await.0,
-        1
-    );
-    assert_eq!(speakers(), 1);
-    assert_eq!(
-        status(&mut control, 4, apply(1, Route::PhoneOnly)).await.0,
-        2
-    );
-    assert_eq!(speakers(), 1);
-    let ours = refused(&mut control, 5, apply(2, chosen("litz.microphone_sink"))).await;
+    let ours = refused(&mut control, 3, apply(0, chosen("litz.microphone_sink"))).await;
     assert_eq!(ours, Code::RouteConflict);
     assert_eq!(
-        status(&mut control, 6, apply(2, chosen("test.a"))).await.0,
-        3
+        status(&mut control, 4, apply(0, chosen("test.a"))).await.0,
+        1
     );
-    assert_eq!(speakers(), 0);
-    let desktop = routes(&mut control, 7).await;
+    let desktop = routes(&mut control, 5).await;
     assert_eq!(desktop.effective, Some(chosen("test.a")));
     assert_eq!(desktop.resolved.as_deref(), Some("test.a"));
 

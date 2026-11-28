@@ -73,7 +73,6 @@ enum Code {
 #[uniffi::remote(Enum)]
 enum Route {
     Mirror { name: Option<String> },
-    PhoneOnly,
 }
 
 #[uniffi::remote(Enum)]

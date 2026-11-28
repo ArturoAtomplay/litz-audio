@@ -25,7 +25,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const MIC_SINK: &str = "litz.microphone_sink";
 const MIC_SOURCE: &str = "litz.microphone";
-pub(super) const SPEAKER: &str = "litz.speaker";
 
 #[derive(Clone)]
 pub struct CommandSender {
@@ -183,7 +182,7 @@ impl Server {
 }
 
 fn owned_by_litz(argument: &str) -> bool {
-    [MIC_SINK, MIC_SOURCE, SPEAKER].iter().any(|name| {
+    [MIC_SINK, MIC_SOURCE].iter().any(|name| {
         argument.starts_with(&format!("sink_name={name} "))
             || argument.starts_with(&format!("source_name={name} "))
     })
@@ -472,7 +471,7 @@ fn serve_connected(
     );
     let finished = network.finish();
     if let Some(capture) = capture {
-        capture.close(server);
+        capture.close();
     }
     microphone.close(server);
     server.finish();
@@ -550,16 +549,10 @@ fn handle(
             let _ = reply.send(capture::outputs(server).map_err(|e| e.to_string()));
         }
         CaptureOperation::Route(route, reply) => {
-            if route == Route::PhoneOnly
-                && let Some(old) = capture.take_if(|c| c.is_speaker())
-            {
-                old.close(server);
-                server.finish();
-            }
             let opened = match Capture::open(server, &route, wake.clone()) {
                 Ok((next, opened)) => {
                     if let Some(old) = capture.replace(next) {
-                        old.close(server);
+                        old.close();
                     }
                     Some(opened)
                 }
@@ -588,8 +581,9 @@ mod tests {
             "sink_name=litz.microphone_sink format=float32le rate=48000 channels=1"
         ));
         assert!(owned_by_litz("source_name=litz.microphone master=x"));
-        assert!(owned_by_litz("sink_name=litz.speaker format=float32le"));
         assert!(!owned_by_litz("sink_name=litz.microphone_sink2 rate=1"));
-        assert!(!owned_by_litz("sink_name=headphones master=litz.speaker"));
+        assert!(!owned_by_litz(
+            "sink_name=headphones master=litz.microphone"
+        ));
     }
 }

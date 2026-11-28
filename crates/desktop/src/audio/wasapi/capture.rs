@@ -33,7 +33,6 @@ pub fn select(route: &Route) -> Result<Device> {
             _ => return Err("the chosen output is not connected".into()),
         },
         Route::Mirror { name: None } => enumerator.get_default_device(Direction::Render)?,
-        Route::PhoneOnly => return Err("Phone-only output is unavailable".into()),
     };
     if device.get_direction() != Direction::Render {
         return Err("the chosen device is not an output".into());

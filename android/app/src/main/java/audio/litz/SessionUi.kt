@@ -42,7 +42,6 @@ internal class Snapshot(session: SessionStatus) {
 internal fun routeDescription(route: Route?, inventory: DesktopRoutes): String =
     when (route) {
         null -> stringResource(R.string.unavailable)
-        is Route.PhoneOnly -> PHONE_SPEAKER
         is Route.Mirror -> {
             val name = route.name
             if (name == null) {
@@ -58,9 +57,6 @@ internal fun routeDescription(route: Route?, inventory: DesktopRoutes): String =
             }
         }
     }
-
-/** The name the computer gives its virtual sink. */
-private const val PHONE_SPEAKER = "Litz Phone Speaker"
 
 internal data class DiagnosticSection(val title: String, val rows: List<Pair<String, String>>)
 
