@@ -424,21 +424,34 @@ struct Media {
     audio: Option<Audio>,
     listening: Option<Config>,
     encoder: Option<Encoder>,
-    sender: MediaSender,
+    outbox: Outbox,
     settings: Settings,
-    reduced: Instant,
     captured: [f32; FRAME],
     rms: Arc<AtomicU32>,
     last_capture_at: Instant,
     captured_len: usize,
     capture_block: Option<crate::audio::Captured>,
     capture_offset: usize,
-    pending_send: Option<usize>,
     microphone_level: GainLimiter,
-    packet: [u8; MAX_DATAGRAM],
-    dropped: u64,
 }
 impl Media {
+    fn new(connection: quinn::Connection, rms: Arc<AtomicU32>) -> Self {
+        Self {
+            connection,
+            audio: None,
+            encoder: None,
+            listening: None,
+            outbox: Outbox::new(),
+            settings: Settings::default(),
+            captured: [0.0; FRAME],
+            rms,
+            last_capture_at: Instant::now(),
+            captured_len: 0,
+            capture_block: None,
+            capture_offset: 0,
+            microphone_level: GainLimiter::new(1.0),
+        }
+    }
     fn clear(&mut self) {
         self.audio.take();
         self.listening = None;
@@ -448,8 +461,8 @@ impl Media {
         self.last_capture_at = Instant::now();
         self.capture_block = None;
         self.capture_offset = 0;
-        self.pending_send = None;
-        self.sender = MediaSender::default();
+        self.outbox.pending = None;
+        self.outbox.sender = MediaSender::default();
     }
     fn listen(&mut self, config: Option<Config>) -> Result<()> {
         self.listening = config;
@@ -485,24 +498,14 @@ impl Media {
         }
         audio.collect();
         audio.set_playback_gain(self.settings.playback_gain);
-        if self.pending_send.is_some() && self.last_capture_at.elapsed() > Duration::from_millis(40)
-        {
-            self.pending_send = None;
+        if self.last_capture_at.elapsed() > Duration::from_millis(40) {
+            self.outbox.pending = None;
         }
         for _ in 0..32 {
             // event() is cancelled whenever a control/status request wins select!.
             // Keep both the encoded packet and the unread callback samples in
             // Media until the transport has actually accepted them.
-            if let Some(len) = self.pending_send {
-                if !self
-                    .sender
-                    .send(&self.connection, &self.packet[..len])
-                    .await?
-                {
-                    self.dropped += 1;
-                }
-                self.pending_send = None;
-            }
+            self.outbox.flush(&self.connection).await?;
             if self.capture_block.is_none() {
                 self.capture_block = audio.capture();
                 self.capture_offset = 0;
@@ -516,7 +519,7 @@ impl Media {
             if block.at.elapsed() > Duration::from_millis(40) {
                 self.capture_block = None;
                 self.captured_len = 0;
-                self.pending_send = None;
+                self.outbox.pending = None;
                 continue;
             }
             let Some(e) = &mut self.encoder else {
@@ -526,7 +529,7 @@ impl Media {
             while self.capture_offset < block.len {
                 let s = block.samples[self.capture_offset];
                 self.capture_offset += 1;
-                self.captured[self.captured_len] = gain(s, 1.0);
+                self.captured[self.captured_len] = sanitize(s);
                 self.captured_len += 1;
                 if self.captured_len < FRAME {
                     continue;
@@ -539,41 +542,58 @@ impl Media {
                 let rms = (self.captured.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
                 self.rms.store(rms.to_bits(), Ordering::Relaxed);
                 self.last_capture_at = Instant::now();
-                let len = e.encode(
-                    &self.captured,
-                    &mut self.packet,
-                    self.connection.max_datagram_size().unwrap_or(0),
-                )?;
+                let limit = self.connection.max_datagram_size().unwrap_or(0);
+                let len = e.encode(&self.captured, &mut self.outbox.packet, limit)?;
                 if audio.fault() {
                     audio.silence();
                     return Err(Failure::AudioDiscontinuity.into());
                 }
                 self.captured_len = 0;
-                self.pending_send = Some(len);
-                if !self
-                    .sender
-                    .send(&self.connection, &self.packet[..len])
-                    .await?
-                {
-                    self.dropped += 1;
-                    if self.reduced.elapsed() > Duration::from_secs(1) {
-                        e.reduce_bitrate()?;
-                        self.reduced = Instant::now();
-                    }
-                } else if self.reduced.elapsed() > Duration::from_secs(10) {
-                    e.recover_bitrate()?;
-                    self.reduced = Instant::now();
-                }
-                self.pending_send = None;
+                self.outbox.pending = Some(len);
+                e.adapt(self.outbox.flush(&self.connection).await?)?;
             }
             self.capture_block = None;
         }
         Ok(())
     }
 }
-fn gain(sample: f32, gain: f32) -> f32 {
+
+/// The encoded microphone packet on its way out. It stays pending until the
+/// transport takes it, because `Media::event` can be cancelled mid-send.
+struct Outbox {
+    sender: MediaSender,
+    packet: [u8; MAX_DATAGRAM],
+    pending: Option<usize>,
+    dropped: u64,
+}
+
+impl Outbox {
+    fn new() -> Self {
+        Self {
+            sender: MediaSender::default(),
+            packet: [0; MAX_DATAGRAM],
+            pending: None,
+            dropped: 0,
+        }
+    }
+
+    /// Sends the pending packet, if any; false when the transport dropped it.
+    async fn flush(&mut self, connection: &quinn::Connection) -> Result<bool> {
+        let Some(len) = self.pending else {
+            return Ok(true);
+        };
+        let sent = self.sender.send(connection, &self.packet[..len]).await?;
+        if !sent {
+            self.dropped += 1;
+        }
+        self.pending = None;
+        Ok(sent)
+    }
+}
+
+fn sanitize(sample: f32) -> f32 {
     if sample.is_finite() {
-        (sample * gain).clamp(-1.0, 1.0)
+        sample.clamp(-1.0, 1.0)
     } else {
         0.0
     }
@@ -897,7 +917,7 @@ impl Connected {
         self.media.capture_offset = 0;
         self.media.captured_len = 0;
         self.media.microphone_level = GainLimiter::new(1.0);
-        self.media.pending_send = None;
+        self.media.outbox.pending = None;
         for stream in Stream::ALL {
             let index = stream.index();
             if self.running[index].is_some() && (!wanted[index] || restarts[index]) {
@@ -1024,7 +1044,6 @@ async fn connect(identity: &Identity, rms: &Arc<AtomicU32>) -> Result<Box<Connec
         return Err(Failure::IdentityChanged.into());
     }
     let control = Control::new(connection.open_bi().await?);
-    let now = Instant::now();
     let mut c = Box::new(Connected {
         _endpoint: endpoint,
         control,
@@ -1038,25 +1057,7 @@ async fn connect(identity: &Identity, rms: &Arc<AtomicU32>) -> Result<Box<Connec
         generation: 0,
         owned: false,
         capture_lost: false,
-        media: Box::new(Media {
-            connection,
-            audio: None,
-            encoder: None,
-            listening: None,
-            sender: MediaSender::default(),
-            settings: Settings::default(),
-            reduced: now,
-            captured: [0.0; FRAME],
-            rms: rms.clone(),
-            last_capture_at: now,
-            captured_len: 0,
-            capture_block: None,
-            capture_offset: 0,
-            pending_send: None,
-            microphone_level: GainLimiter::new(1.0),
-            packet: [0; MAX_DATAGRAM],
-            dropped: 0,
-        }),
+        media: Box::new(Media::new(connection, rms.clone())),
     });
     match c.rpc(Message::GetState {}).await? {
         Message::Status { .. } => {}
@@ -1248,7 +1249,7 @@ impl Supervisor {
             listening_stats: audio
                 .filter(|_| c.is_some_and(|c| c.media.listening.is_some()))
                 .map(Audio::listening),
-            transport_drops: c.map(|c| c.media.dropped),
+            transport_drops: c.map(|c| c.media.outbox.dropped),
         }
     }
 
@@ -2131,9 +2132,9 @@ mod tests {
     fn defaults_are_stopped_raw_and_gains_are_bounded() {
         let s = Settings::default();
         assert!(!s.mic && !s.playback && s.reconnect);
-        assert_eq!(gain(0.25, 2.0), 0.5);
-        assert_eq!(gain(f32::NAN, 1.0), 0.0);
-        assert_eq!(gain(0.9, 2.0), 1.0);
+        assert_eq!(sanitize(0.25), 0.25);
+        assert_eq!(sanitize(f32::NAN), 0.0);
+        assert_eq!(sanitize(1.5), 1.0);
         assert!(
             Settings {
                 playback_gain: f32::INFINITY,

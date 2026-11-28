@@ -1,6 +1,7 @@
 use crate::pcm::RATE;
 use crate::protocol::{Config, FRAME, HEADER, Header, MAX_DATAGRAM, Stream};
 use opus::{Application, Bitrate, Channels};
+use std::time::{Duration, Instant};
 
 fn channels(stream: Stream) -> Channels {
     match stream {
@@ -15,6 +16,7 @@ pub struct Encoder {
     sequence: u32,
     timestamp: u64,
     bitrate: i32,
+    adapted_at: Instant,
 }
 impl Encoder {
     pub fn try_new(config: Config) -> Result<Self, opus::Error> {
@@ -33,13 +35,28 @@ impl Encoder {
             sequence: 0,
             timestamp: 0,
             bitrate,
+            adapted_at: Instant::now(),
         })
     }
-    pub fn reduce_bitrate(&mut self) -> Result<(), opus::Error> {
+    /// Follows congestion: a packet the transport dropped lowers the bitrate
+    /// at most once a second, and ten seconds without drops raise it again.
+    pub fn adapt(&mut self, sent: bool) -> Result<(), opus::Error> {
+        let since = self.adapted_at.elapsed();
+        if !sent && since > Duration::from_secs(1) {
+            self.reduce_bitrate()?;
+        } else if sent && since > Duration::from_secs(10) {
+            self.recover_bitrate()?;
+        } else {
+            return Ok(());
+        }
+        self.adapted_at = Instant::now();
+        Ok(())
+    }
+    fn reduce_bitrate(&mut self) -> Result<(), opus::Error> {
         self.bitrate = (self.bitrate * 4 / 5).max(self.config.stream.bitrates().1);
         self.encoder.set_bitrate(Bitrate::Bits(self.bitrate))
     }
-    pub fn recover_bitrate(&mut self) -> Result<(), opus::Error> {
+    fn recover_bitrate(&mut self) -> Result<(), opus::Error> {
         self.bitrate = (self.bitrate * 5 / 4).min(self.config.stream.bitrates().0);
         self.encoder.set_bitrate(Bitrate::Bits(self.bitrate))
     }

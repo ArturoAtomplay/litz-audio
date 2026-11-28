@@ -143,7 +143,6 @@ struct Streaming<'a> {
     advertised: DesktopRoutes,
     packet: [u8; MAX_DATAGRAM],
     sender: MediaSender,
-    reduced_at: Instant,
     origin: Instant,
 }
 
@@ -195,7 +194,6 @@ impl<'a> Streaming<'a> {
             advertised,
             packet: [0; MAX_DATAGRAM],
             sender: MediaSender::default(),
-            reduced_at: Instant::now(),
             origin: Instant::now(),
         })
     }
@@ -879,13 +877,7 @@ impl<'a> Streaming<'a> {
             let limit = self.c.max_datagram_size().unwrap_or(0);
             let size = encoder.encode(&self.captured, &mut self.packet, limit)?;
             let sent = self.sender.send(self.c, &self.packet[..size]).await?;
-            if !sent && self.reduced_at.elapsed() > Duration::from_secs(1) {
-                encoder.reduce_bitrate()?;
-                self.reduced_at = Instant::now();
-            } else if sent && self.reduced_at.elapsed() > Duration::from_secs(10) {
-                encoder.recover_bitrate()?;
-                self.reduced_at = Instant::now();
-            }
+            encoder.adapt(sent)?;
         }
         Ok(())
     }
