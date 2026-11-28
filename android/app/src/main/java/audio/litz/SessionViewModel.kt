@@ -304,7 +304,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                message(e.text())
+                mutable.update { it.copy(ready = true, message = e.text()) }
             }
         }
     }
