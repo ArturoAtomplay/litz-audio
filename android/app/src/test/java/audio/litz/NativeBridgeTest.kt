@@ -26,10 +26,10 @@ class NativeBridgeTest {
         val phone = registryPhone(registryCreate())
         assertTrue(phone.certificate.isNotEmpty() && phone.desktop.isEmpty())
         Engine(phone.copy(desktop = phone.certificate, endpoint = "127.0.0.1:9")).use { engine ->
-            val status = engine.set(Settings(mic = true, reconnect = false))
+            val status = engine.set(Settings(mic = true, reconnect = false)).status
             assertFalse(status.microphone.running)
             assertNotNull(status.error)
-            val stopped = engine.stop()
+            val stopped = engine.stop().status
             assertFalse(stopped.desired.mic)
             assertEquals(SessionState.IDLE, stopped.state)
         }

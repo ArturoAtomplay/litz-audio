@@ -161,7 +161,7 @@ enum Command {
 }
 struct Request {
     command: Command,
-    reply: mpsc::SyncSender<Status>,
+    reply: mpsc::SyncSender<StatusUpdate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, uniffi::Enum)]
@@ -235,18 +235,20 @@ struct Latest {
     closed: bool,
 }
 impl Published {
-    fn offer(&self, status: Status) {
+    /// Publishes `status` if its settled part changed, and returns the version it carries.
+    fn offer(&self, status: Status) -> u64 {
         let mut latest = self.latest.lock().unwrap();
         if latest
             .status
             .as_ref()
             .is_some_and(|known| known.settled() == status.settled())
         {
-            return;
+            return latest.version;
         }
         latest.version += 1;
         latest.status = Some(status);
         self.changed.notify_all();
+        latest.version
     }
     fn close(&self) {
         self.latest.lock().unwrap().closed = true;
@@ -277,7 +279,7 @@ impl Engine {
         self.cancel.notify_one();
     }
 
-    pub fn status(&self) -> std::result::Result<Status, Failure> {
+    pub fn status(&self) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Status)
     }
 
@@ -313,19 +315,19 @@ impl Engine {
         self.published.close();
     }
 
-    pub fn connect(&self) -> std::result::Result<Status, Failure> {
+    pub fn connect(&self) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Connect)
     }
 
-    pub fn refresh_routes(&self) -> std::result::Result<Status, Failure> {
+    pub fn refresh_routes(&self) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::RefreshRoutes)
     }
 
-    pub fn forget(&self) -> std::result::Result<Status, Failure> {
+    pub fn forget(&self) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Forget)
     }
 
-    pub fn address(&self, endpoint: SocketAddr) -> std::result::Result<Status, Failure> {
+    pub fn address(&self, endpoint: SocketAddr) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Address { endpoint })
     }
 
@@ -333,7 +335,7 @@ impl Engine {
         &self,
         expected_revision: u64,
         route: Route,
-    ) -> std::result::Result<Status, Failure> {
+    ) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Route {
             expected_revision,
             route,
@@ -344,18 +346,18 @@ impl Engine {
         &self,
         expected_revision: u64,
         voice: VoiceSettings,
-    ) -> std::result::Result<Status, Failure> {
+    ) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Voice {
             expected_revision,
             voice,
         })
     }
 
-    pub fn set(&self, settings: Settings) -> std::result::Result<Status, Failure> {
+    pub fn set(&self, settings: Settings) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Set { settings })
     }
 
-    pub fn stop(&self) -> std::result::Result<Status, Failure> {
+    pub fn stop(&self) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Stop)
     }
 }
@@ -395,7 +397,7 @@ impl Engine {
             published,
         })
     }
-    fn request(&self, command: Command) -> std::result::Result<Status, Failure> {
+    fn request(&self, command: Command) -> std::result::Result<StatusUpdate, Failure> {
         let closed = || Failure::Internal {
             detail: "engine closed".into(),
         };
@@ -1669,7 +1671,9 @@ async fn run(
                 } else {
                     supervisor.command(request.command, &cancel).await;
                 }
-                let _ = request.reply.send(supervisor.status());
+                let status = supervisor.status();
+                let version = published.offer(status.clone());
+                let _ = request.reply.send(StatusUpdate { version, status });
             }
             Event::HandedOff(result) => supervisor.handed_off(result).await,
             Event::Connection(Ok(())) => {}
@@ -1993,10 +1997,12 @@ mod tests {
             let engine = engine.clone();
             move || engine.changes(first.version)
         });
-        engine.connect().unwrap();
+        let reply = engine.connect().unwrap();
         let next = waiting.join().unwrap().unwrap();
         assert!(next.version > first.version);
         assert!(next.status.error.is_some());
+        assert!(reply.version >= next.version);
+        assert_eq!(reply.status.settled(), next.status.settled());
         let blocked = std::thread::spawn({
             let engine = engine.clone();
             move || engine.changes(u64::MAX)
@@ -2022,14 +2028,14 @@ mod tests {
                 reconnect,
                 ..Settings::default()
             };
-            let status = engine.set(settings).unwrap();
+            let status = engine.set(settings).unwrap().status;
             assert!(!status.microphone.running && !status.listening.running);
             assert!(status.error.is_some());
             if reconnect {
                 assert_eq!(status.state, SessionState::Reconnecting);
                 assert!(status.reconnect_allowed);
             }
-            let status = engine.stop().unwrap();
+            let status = engine.stop().unwrap().status;
             assert!(!status.desired.mic && !status.desired.playback);
             assert_eq!(status.state, SessionState::Idle);
         }

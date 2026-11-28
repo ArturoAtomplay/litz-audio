@@ -32,6 +32,7 @@ import audio.litz.native.Route
 import audio.litz.native.SessionState
 import audio.litz.native.Settings
 import audio.litz.native.Status
+import audio.litz.native.StatusUpdate
 import audio.litz.native.VoiceSettings
 import audio.litz.native.changesAudioPath
 import audio.litz.native.defaultPort
@@ -81,6 +82,8 @@ class SessionService : Service() {
     // the engine from another thread without racing its close.
     private var engine: Engine? = null
     private var watcher: Job? = null
+    /** Version of the engine status on screen; each engine counts from zero. */
+    private var shownVersion = 0UL
     private val lifetime = Any()
     private var stopGeneration = 0
     private val mutable = MutableStateFlow(SessionStatus())
@@ -341,7 +344,7 @@ class SessionService : Service() {
             mutable.value =
                 SessionStatus(
                     desired,
-                    result,
+                    newest(result),
                     error = reason,
                     directionErrors =
                         if (reason != null) mutable.value.directionErrors else listOf(null, null),
@@ -382,19 +385,22 @@ class SessionService : Service() {
         publish(native { it.set(desired) }, reason)
     }
 
-    private suspend fun openEngine() =
-        withContext(nativeDispatcher) {
-            if (engine == null) {
+    /** Runs with [mutex] held, which keeps a second engine from opening. */
+    private suspend fun openEngine() {
+        if (engine != null) return
+        val opened =
+            withContext(nativeDispatcher) {
                 val identity =
                     IdentityStore(this@SessionService).readSelected()
                         ?: throw UserFacingException(UiText(R.string.message_pair_first))
-                val opened = Engine(identity)
-                synchronized(lifetime) {
-                    engine = opened
-                    watcher = watch(opened)
-                }
+                Engine(identity)
             }
+        shownVersion = 0UL
+        synchronized(lifetime) {
+            engine = opened
+            watcher = watch(opened)
         }
+    }
 
     /** Publishes each status change the engine reports, until it shuts down. */
     private fun watch(opened: Engine) =
@@ -409,7 +415,7 @@ class SessionService : Service() {
                     }
                 seen = update.version
                 Log.i(TAG, describe(update.status))
-                mutex.withLock { if (active && engine === opened) publish(update.status) }
+                mutex.withLock { if (active && engine === opened) publish(update) }
             }
         }
 
@@ -443,12 +449,23 @@ class SessionService : Service() {
                 } catch (_: Exception) {
                     null
                 } ?: return@launch
-            mutable.update { it.copy(status = fresh) }
+            mutable.update { it.copy(status = newest(fresh)) }
         }
     }
 
-    private suspend fun native(call: (Engine) -> Status): Status? =
+    private suspend fun native(call: (Engine) -> StatusUpdate): StatusUpdate? =
         withContext(nativeDispatcher) { engine?.let(call) }
+
+    /**
+     * The status [update] carries, or the one already shown when that is newer: a command's reply
+     * and the watcher's update can arrive in either order.
+     */
+    private fun newest(update: StatusUpdate?): Status? {
+        if (update == null) return null
+        if (update.version < shownVersion) return mutable.value.status
+        shownVersion = update.version
+        return update.status
+    }
 
     /**
      * Takes the engine out of use. A call on a closed engine throws, so the caller closes it only
@@ -470,7 +487,8 @@ class SessionService : Service() {
         withContext(nativeDispatcher) { closing.close() }
     }
 
-    private suspend fun publish(status: Status?, reason: UiText? = null) {
+    private suspend fun publish(update: StatusUpdate?, reason: UiText? = null) {
+        val status = newest(update)
         if (status?.connectedEndpoint != mutable.value.status?.connectedEndpoint) checkUsb()
         status?.let { desired = it.desired }
         val error = reason ?: status?.error?.let { failureText(it) } ?: localError
@@ -595,7 +613,7 @@ class SessionService : Service() {
             }
     }
 
-    private fun control(call: (Engine) -> Status) {
+    private fun control(call: (Engine) -> StatusUpdate) {
         mutable.value = mutable.value.copy(pending = true, audioPending = false, error = null)
         scope.launch {
             mutex.withLock {
