@@ -1,6 +1,8 @@
 package audio.litz
 
-import android.content.*
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.provider.Settings
 
 internal object UsbTether {

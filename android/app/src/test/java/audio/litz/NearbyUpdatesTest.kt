@@ -7,7 +7,8 @@ import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import java.net.InetAddress
 import java.util.concurrent.Executor
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
