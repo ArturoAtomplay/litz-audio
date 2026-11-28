@@ -1,7 +1,10 @@
 package audio.litz
 
 import android.app.Application
-import android.content.*
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -19,26 +22,22 @@ import audio.litz.native.Route
 import audio.litz.native.SavedComputer
 import audio.litz.native.Settings
 import audio.litz.native.VoiceSettings
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal fun retryDelay(seen: Boolean, failures: Int): Long =
     if (seen) 2_000L shl failures.coerceIn(0, 3) else 60_000L
 
 private const val IDLE_CLOSE_MS = 30_000L
-
-sealed interface SessionLifecycle {
-    data object Idle : SessionLifecycle
-
-    data class Connecting(val endpoint: String) : SessionLifecycle
-
-    data class Connected(val desktop: String) : SessionLifecycle
-
-    data class Streaming(val desktop: String, val running: List<Boolean>) : SessionLifecycle
-}
 
 @Immutable
 internal data class UiState(
@@ -57,20 +56,7 @@ internal data class UiState(
     val pairingConfirm: Boolean = false,
     val discovering: Boolean = false,
     val quiet: Boolean = false,
-) {
-    val lifecycle: SessionLifecycle
-        get() {
-            val snapshot = Snapshot(session)
-            val runningStreams = (0..1).filter { snapshot.running(it) }
-            return when {
-                runningStreams.isNotEmpty() ->
-                    SessionLifecycle.Streaming(desktop, runningStreams.map { true })
-                ready && snapshot.connected -> SessionLifecycle.Connected(desktop)
-                session.pending -> SessionLifecycle.Connecting(desktop)
-                else -> SessionLifecycle.Idle
-            }
-        }
-}
+)
 
 class SessionViewModel(application: Application) : AndroidViewModel(application) {
     private val context
@@ -89,58 +75,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             failed = { reason -> mutable.update { it.copy(message = reason, discovering = false) } },
         ) { nearby ->
             val update = ++discoveryUpdate
-            viewModelScope.launch {
-                val selectedUsb =
-                    usb.endpoint?.takeIf { it.first == mutable.value.selected }?.second
-                val candidates =
-                    nearby
-                        .filter { it.compatible }
-                        .map { computer ->
-                            if (
-                                computer.fingerprint == mutable.value.selected &&
-                                    selectedUsb != null
-                            )
-                                computer.copy(endpoints = computer.endpoints + selectedUsb)
-                            else computer
-                        }
-                val ordered =
-                    withContext(Dispatchers.IO) {
-                        UsbRoutes.prefer(candidates, UsbRoutes.subnets())
-                    }
-                if (update != discoveryUpdate) return@launch
-                mutable.update {
-                    it.copy(nearby = ordered, incompatible = nearby.filterNot { it.compatible })
-                }
-                ordered
-                    .firstOrNull { it.fingerprint == mutable.value.selected }
-                    ?.endpoints
-                    ?.firstOrNull { endpoint ->
-                        endpoint.firstOrNull()?.isDigit() == true &&
-                            usb.subnets.none { it.contains(endpoint) }
-                    }
-                    ?.let { service?.rememberWifiAddress(it) }
-                val store = IdentityStore(context)
-                var selectedMoved = false
-                withContext(Dispatchers.IO) {
-                    ordered.forEach {
-                        if (
-                            !(it.fingerprint == mutable.value.selected &&
-                                (mutable.value.settings.mic || mutable.value.settings.playback) &&
-                                usb.subnets.isNotEmpty()) &&
-                                store.updateAddress(it.fingerprint, it.endpoint) &&
-                                it.fingerprint == mutable.value.selected
-                        )
-                            selectedMoved = true
-                    }
-                }
-                val saved = withContext(Dispatchers.IO) { store.saved() }
-                mutable.update { it.copy(saved = saved) }
-                if (selectedMoved)
-                    saved
-                        .firstOrNull { it.fingerprint == mutable.value.selected }
-                        ?.let { service?.address(it.endpoint) }
-                reconnectIfIdle()
-            }
+            viewModelScope.launch { showNearby(nearby, update) }
         }
     private var forgetting = false
     private var idleClose: Job? = null
@@ -164,6 +99,57 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     if (!ui.settings.mic && !ui.settings.playback && ui.pairing == null)
                         service?.disconnectAndWait()
                 }
+    }
+
+    /**
+     * Shows the computers found in discovery update [update], unless a newer one superseded it, and
+     * saves any new address of a paired computer. While a session streams over USB, the selected
+     * computer keeps its saved address.
+     */
+    private suspend fun showNearby(nearby: List<NearbyComputer>, update: Int) {
+        val link = usb
+        val selected = mutable.value.selected
+        val selectedUsb = link.endpoint?.takeIf { it.first == selected }?.second
+        val candidates =
+            nearby
+                .filter { it.compatible }
+                .map { computer ->
+                    if (computer.fingerprint == selected && selectedUsb != null)
+                        computer.copy(endpoints = computer.endpoints + selectedUsb)
+                    else computer
+                }
+        val ordered =
+            withContext(Dispatchers.IO) { UsbRoutes.prefer(candidates, UsbRoutes.subnets()) }
+        if (update != discoveryUpdate) return
+        mutable.update {
+            it.copy(nearby = ordered, incompatible = nearby.filterNot { it.compatible })
+        }
+        ordered
+            .firstOrNull { it.fingerprint == selected }
+            ?.endpoints
+            ?.firstOrNull { endpoint ->
+                endpoint.firstOrNull()?.isDigit() == true &&
+                    link.subnets.none { it.contains(endpoint) }
+            }
+            ?.let { service?.rememberWifiAddress(it) }
+        val streaming = mutable.value.settings.mic || mutable.value.settings.playback
+        val keepSelected = streaming && link.subnets.isNotEmpty()
+        val store = IdentityStore(context)
+        var selectedMoved = false
+        val saved =
+            withContext(Dispatchers.IO) {
+                for (computer in ordered) {
+                    val isSelected = computer.fingerprint == selected
+                    if (isSelected && keepSelected) continue
+                    if (store.updateAddress(computer.fingerprint, computer.endpoint) && isSelected)
+                        selectedMoved = true
+                }
+                store.saved()
+            }
+        mutable.update { it.copy(saved = saved) }
+        if (selectedMoved)
+            saved.firstOrNull { it.fingerprint == selected }?.let { service?.address(it.endpoint) }
+        reconnectIfIdle()
     }
 
     private fun seen(ui: UiState) =
@@ -238,7 +224,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     }
                 collection =
                     viewModelScope.launch {
-                        service!!.status.collect { status ->
+                        bound.status.collect { status ->
                             val enrolled = status.status?.enrolled == true
                             mutable.update {
                                 it.copy(
@@ -296,27 +282,30 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             Context.BIND_AUTO_CREATE,
         )
         viewModelScope.launch {
-            runCatching {
-                    val preferences = Preferences(context).read()
-                    val store = IdentityStore(context)
-                    val identity = withContext(Dispatchers.IO) { store.phone() }
-                    val saved = withContext(Dispatchers.IO) { store.saved() }
-                    val selected = withContext(Dispatchers.IO) { store.selectedFingerprint() }
-                    mutable.update {
-                        it.copy(
-                            settings =
-                                if (it.session.status == null && !it.session.pending) preferences
-                                else it.settings,
-                            ready = true,
-                            paired = selected != null,
-                            saved = saved,
-                            selected = selected,
-                            desktop = identity.endpoint,
-                        )
-                    }
-                    reconnectIfIdle()
+            try {
+                val preferences = Preferences(context).read()
+                val store = IdentityStore(context)
+                val identity = withContext(Dispatchers.IO) { store.phone() }
+                val saved = withContext(Dispatchers.IO) { store.saved() }
+                val selected = withContext(Dispatchers.IO) { store.selectedFingerprint() }
+                mutable.update {
+                    it.copy(
+                        settings =
+                            if (it.session.status == null && !it.session.pending) preferences
+                            else it.settings,
+                        ready = true,
+                        paired = selected != null,
+                        saved = saved,
+                        selected = selected,
+                        desktop = identity.endpoint,
+                    )
                 }
-                .onFailure { message(it.text()) }
+                reconnectIfIdle()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message(e.text())
+            }
         }
     }
 
@@ -465,6 +454,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                         message = UiText(R.string.computer_forgotten),
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 message(UiText(R.string.computer_forget_failed, listOf(e.reason())))
             } finally {
@@ -488,6 +479,8 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                     )
                 }
                 service?.connect()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 message(UiText(R.string.computer_select_failed, listOf(e.reason())))
             }

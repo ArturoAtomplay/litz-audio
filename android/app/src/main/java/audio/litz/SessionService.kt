@@ -292,6 +292,8 @@ class SessionService : Service() {
                     )
                 try {
                     applyLocked(reason)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     fail(e.text())
                 }
@@ -409,7 +411,14 @@ class SessionService : Service() {
     /** Fresh readings for screens that show them; state changes arrive by themselves. */
     internal fun refreshReadings() {
         scope.launch {
-            val fresh = runCatching { native { it.status() } }.getOrNull() ?: return@launch
+            val fresh =
+                try {
+                    native { it.status() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                } ?: return@launch
             mutable.update { it.copy(status = fresh) }
         }
     }
@@ -510,7 +519,13 @@ class SessionService : Service() {
     internal fun refreshRoutes() = control { it.refreshRoutes() }
 
     internal suspend fun forgetAndWait() {
-        mutex.withLock { runCatching { native { it.forget() } } }
+        mutex.withLock {
+            try {
+                native { it.forget() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {}
+        }
         disconnectAndWait()
     }
 
@@ -569,6 +584,8 @@ class SessionService : Service() {
                     controlConnected = true
                     active = true
                     publish(native(call))
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     mutable.value = mutable.value.copy(pending = false, error = e.text())
                 }
