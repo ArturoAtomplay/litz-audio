@@ -172,7 +172,7 @@ impl ServerCertVerifier for ProvisionalDesktopVerifier {
 }
 
 pub fn provisional_client(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
+    let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(ProvisionalDesktopVerifier))
@@ -180,25 +180,23 @@ pub fn provisional_client(cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientCo
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),
         )?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    tls.enable_early_data = false;
-    let mut config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
-    ));
-    config.transport_config(limits());
-    Ok(config)
+    quic_client(tls)
 }
 
 pub fn client(desktop: Vec<u8>, cert: Vec<u8>, key: Vec<u8>) -> Result<quinn::ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(desktop))?;
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
+    let tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_client_auth_cert(
             vec![CertificateDer::from(cert)],
             PrivatePkcs8KeyDer::from(key).into(),
         )?;
+    quic_client(tls)
+}
+
+fn quic_client(mut tls: rustls::ClientConfig) -> Result<quinn::ClientConfig> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.enable_early_data = false;
     let mut config = quinn::ClientConfig::new(Arc::new(
