@@ -130,9 +130,7 @@ struct Streaming<'a> {
     voice: Option<Worker>,
     receiver: Option<Receiver>,
     encoder: Option<Encoder>,
-    mic_pending: [f32; FRAME],
-    mic_offset: usize,
-    mic_len: usize,
+    mic: MicBlock,
     captured: [f32; FRAME * 2],
     captured_frames: usize,
     mic_start: Option<MicStart>,
@@ -182,9 +180,7 @@ impl<'a> Streaming<'a> {
             voice: None,
             receiver: None,
             encoder: None,
-            mic_pending: [0.0; FRAME],
-            mic_offset: 0,
-            mic_len: 0,
+            mic: MicBlock::default(),
             captured: [0.0; FRAME * 2],
             captured_frames: 0,
             mic_start: None,
@@ -223,7 +219,11 @@ impl<'a> Streaming<'a> {
                 }
                 moved = optional(self.ports.capture.as_mut().map(|c| c.resolved.changed())),
                     if self.route_work.is_none() => {
-                        self.output_moved(moved.is_ok());
+                        if moved.is_ok() {
+                            self.list_outputs(0, false);
+                        } else {
+                            self.lose_capture();
+                        }
                     }
                 request = self.control.read(), if self.route_work.is_none() => {
                     if let Some(exit) = self.request(request?).await? {
@@ -266,11 +266,6 @@ impl<'a> Streaming<'a> {
         self.reply(request_id, Message::Error { code }).await
     }
 
-    fn reset_mic(&mut self) {
-        self.mic_offset = 0;
-        self.mic_len = 0;
-    }
-
     fn drain_capture(&mut self) {
         if let Some(capture) = &mut self.ports.capture {
             while capture.samples.pop().is_ok() {}
@@ -293,7 +288,7 @@ impl<'a> Streaming<'a> {
         };
         retire(self.voice.replace(next));
         self.receiver = Some(Receiver::try_new(config)?);
-        self.reset_mic();
+        self.mic.clear();
         self.ports.reset.store(true, Ordering::Release);
         self.session.start(config).map_err(|_| "start")?;
         info!("microphone on");
@@ -425,14 +420,6 @@ impl<'a> Streaming<'a> {
             recover,
             task: inventory(self.ports),
         });
-    }
-
-    fn output_moved(&mut self, open: bool) {
-        if open {
-            self.list_outputs(0, false);
-        } else {
-            self.lose_capture();
-        }
     }
 
     fn listed_again(&self, endpoints: &[Endpoint]) -> bool {
@@ -690,7 +677,7 @@ impl<'a> Streaming<'a> {
         if stream == Stream::Mic {
             retire(self.voice.take());
             self.receiver = None;
-            self.reset_mic();
+            self.mic.clear();
             self.ports.reset.store(true, Ordering::Release);
         } else {
             if self.ports.capture.is_some()
@@ -794,7 +781,7 @@ impl<'a> Streaming<'a> {
         let generation = receiver.generation();
         let _ = receiver.push(datagram, self.origin.elapsed().as_secs_f64());
         if receiver.generation() != generation {
-            self.reset_mic();
+            self.mic.clear();
             self.ports.reset.store(true, Ordering::Release);
             if let Some(voice) = &mut self.voice {
                 voice.reset()?;
@@ -819,8 +806,7 @@ impl<'a> Streaming<'a> {
             let stale = demand.at.elapsed() > Duration::from_millis(40);
             if stale || demand.reset {
                 receiver.clear();
-                self.mic_offset = 0;
-                self.mic_len = 0;
+                self.mic.clear();
                 if let Some(voice) = &mut self.voice {
                     voice.reset()?;
                 }
@@ -837,8 +823,7 @@ impl<'a> Streaming<'a> {
                     receiver,
                     demand.frames,
                     now.as_secs_f64(),
-                    &mut self.mic_pending,
-                    (&mut self.mic_offset, &mut self.mic_len),
+                    &mut self.mic,
                     self.voice.as_mut(),
                 ),
             )
@@ -904,13 +889,37 @@ impl<'a> Streaming<'a> {
     }
 }
 
+/// Decoded microphone audio not yet written to the virtual microphone:
+/// `samples[offset..len]`.
+struct MicBlock {
+    samples: [f32; FRAME],
+    offset: usize,
+    len: usize,
+}
+
+impl Default for MicBlock {
+    fn default() -> Self {
+        Self {
+            samples: [0.0; FRAME],
+            offset: 0,
+            len: 0,
+        }
+    }
+}
+
+impl MicBlock {
+    fn clear(&mut self) {
+        self.offset = 0;
+        self.len = 0;
+    }
+}
+
 async fn fill_mic(
     producer: &mut PcmProducer,
     receiver: &mut Receiver,
     frames: usize,
     now: f64,
-    pending: &mut [f32; FRAME],
-    (offset, len): (&mut usize, &mut usize),
+    mic: &mut MicBlock,
     mut voice: Option<&mut Worker>,
 ) -> Result<()> {
     // Voice processing works on whole codec frames, so it decodes a frame ahead.
@@ -918,26 +927,28 @@ async fn fill_mic(
     receiver.set_render_quantum(frames.max(block));
     let mut remaining = frames.min(litz_core::pcm::CAPACITY);
     while remaining > 0 {
-        if *offset == *len {
+        if mic.offset == mic.len {
             let generation = receiver.generation();
-            for chunk in pending[..block].as_chunks_mut::<CHUNK>().0 {
+            for chunk in mic.samples[..block].as_chunks_mut::<CHUNK>().0 {
                 receiver.render(now, chunk)?;
             }
             if let Some(voice) = &mut voice {
                 if receiver.generation() != generation {
                     voice.reset()?;
                 }
-                voice.process(pending).await?;
+                voice.process(&mut mic.samples).await?;
             }
-            *offset = 0;
-            *len = block;
+            mic.offset = 0;
+            mic.len = block;
         }
-        let take = remaining.min(*len - *offset).min(producer.free_samples());
+        let take = remaining
+            .min(mic.len - mic.offset)
+            .min(producer.free_samples());
         if take == 0 {
             break;
         }
-        producer.push(&pending[*offset..*offset + take]);
-        *offset += take;
+        producer.push(&mic.samples[mic.offset..mic.offset + take]);
+        mic.offset += take;
         remaining -= take;
     }
     Ok(())
