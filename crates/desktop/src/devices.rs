@@ -126,40 +126,39 @@ fn saved() -> Result<Trust> {
     Ok(identity::load_or_create(&path)?.trust)
 }
 
-/// Only safe when no daemon answered: the daemon keeps the registry in memory.
 fn forget_saved(query: &str) -> Result<String> {
-    let directory = identity::directory()?;
-    let path = directory.join("identity.json");
-    if !path.exists() {
-        return Err("no phones are paired".into());
-    }
-    let _lock = identity::agent_lock(&directory)?.ok_or("litzd is starting; try again shortly")?;
-    let mut identity = identity::load_or_create(&path)?;
-    let phone = find(&identity.trust, query)?;
-    let name = phone.name.clone();
-    identity.trust = identity.trust.forget(&phone.certificate.clone());
-    identity::save(&path, &identity)?;
-    Ok(name)
+    change_saved(|trust| {
+        let phone = find(trust, query)?;
+        let (certificate, name) = (phone.certificate.clone(), phone.name.clone());
+        *trust = trust.forget(&certificate);
+        Ok(name)
+    })
+}
+
+fn forget_all_saved() -> Result<Vec<String>> {
+    change_saved(|trust| {
+        let forgotten = std::mem::take(trust);
+        Ok(forgotten
+            .phones
+            .into_iter()
+            .map(|phone| phone.name)
+            .collect())
+    })
 }
 
 /// Only safe when no daemon answered: the daemon keeps the registry in memory.
-fn forget_all_saved() -> Result<Vec<String>> {
+/// Without saved phones, `change` sees an empty registry and nothing is written.
+fn change_saved<T>(change: impl FnOnce(&mut Trust) -> Result<T>) -> Result<T> {
     let directory = identity::directory()?;
     let path = directory.join("identity.json");
     if !path.exists() {
-        return Ok(Vec::new());
+        return change(&mut Trust::default());
     }
     let _lock = identity::agent_lock(&directory)?.ok_or("litzd is starting; try again shortly")?;
     let mut identity = identity::load_or_create(&path)?;
-    let names = identity
-        .trust
-        .phones
-        .iter()
-        .map(|p| p.name.clone())
-        .collect();
-    identity.trust = Trust::default();
+    let changed = change(&mut identity.trust)?;
     identity::save(&path, &identity)?;
-    Ok(names)
+    Ok(changed)
 }
 
 /// `None` when no daemon is listening.
