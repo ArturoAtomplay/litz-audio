@@ -724,26 +724,18 @@ impl Connected {
             && old.output == desired.output;
         if can_preserve_audio {
             self.media.settings = desired.clone();
+            self.media.settings.playback = false;
             if desired.playback {
-                self.epoch = self.epoch.checked_add(1).ok_or("epoch exhausted")?;
-                let config = Config {
-                    stream: Stream::Playback,
-                    epoch: self.epoch,
-                };
-                match self.rpc(Message::Start(config)).await? {
-                    Message::Status { running, .. } if running[1] == Some(config) => {
+                match self.start_stream(Stream::Playback).await? {
+                    Ok(config) => {
                         self.media.listen(Some(config))?;
                         self.media.settings.playback = true;
                         self.direction_errors[1] = None;
                     }
-                    Message::Error { code } => {
-                        self.media.settings.playback = false;
+                    Err(code) => {
                         self.direction_errors[1] = Some(Failure::ComputerRefused { reason: code });
                     }
-                    _ => return Err(Failure::UnexpectedReply.into()),
                 }
-            } else {
-                self.media.settings.playback = false;
             }
         } else {
             self.media.settings.playback = false;
@@ -823,177 +815,180 @@ impl Connected {
         Ok(())
     }
     async fn apply(&mut self, desired: &Settings) -> Result<()> {
-        if desired.mic || desired.playback {
-            self.acquire(desired.takeover).await?;
-        } else {
+        if !desired.mic && !desired.playback {
             return self.release().await;
         }
-        let old = &self.media.settings;
-        if self
+        self.acquire(desired.takeover).await?;
+        let reusable = self
             .media
             .audio
             .as_ref()
             .is_some_and(|audio| !audio.fault())
             && can_reuse_audio(
-                old,
+                &self.media.settings,
                 desired,
                 self.media.encoder.is_some(),
                 self.media.listening.is_some(),
-            )
-        {
-            if old.muted != desired.muted && desired.mic {
-                if desired.muted {
-                    self.media.encoder = None;
-                    self.media.captured_len = 0;
-                    self.rpc(Message::Stop {
-                        stream: Stream::Mic,
-                    })
-                    .await?;
-                } else {
-                    self.epoch = self.epoch.checked_add(1).ok_or("epoch exhausted")?;
-                    let config = Config {
-                        stream: Stream::Mic,
-                        epoch: self.epoch,
-                    };
-                    if !matches!(self.rpc(Message::Start(config)).await?, Message::Status { running, .. } if running[0] == Some(config))
-                    {
-                        return Err(Failure::UnexpectedReply.into());
-                    }
-                    self.media.captured_len = 0;
-                    self.media.encoder = Some(Encoder::try_new(config)?);
-                }
+            );
+        if reusable {
+            if desired.mic && self.media.settings.muted != desired.muted {
+                self.set_muted(desired.muted).await?;
             }
             self.media.settings = desired.clone();
             return Ok(());
         }
-        let source = capture_source(desired);
+        self.stop_restarted(desired).await?;
+        self.media.settings = desired.clone();
+        self.direction_errors = [None, None];
+        let wanted = [desired.mic && !desired.muted, desired.playback];
+        if wanted == [false, false] {
+            return Ok(());
+        }
+        let (mut audio, mut enabled) = self.open_audio(desired, wanted)?;
+        for stream in Stream::ALL {
+            if !enabled[stream.index()] && self.running[stream.index()].is_some() {
+                self.stop_stream(stream).await?;
+            }
+        }
+        for stream in Stream::ALL {
+            if !enabled[stream.index()] || self.running[stream.index()].is_some() {
+                continue;
+            }
+            match self.start_stream(stream).await? {
+                Ok(config) if stream == Stream::Mic => {
+                    self.media.encoder = Some(Encoder::try_new(config)?);
+                }
+                Ok(config) => self.media.listening = Some(config),
+                Err(code) => {
+                    self.direction_errors[stream.index()] =
+                        Some(Failure::ComputerRefused { reason: code });
+                    enabled[stream.index()] = false;
+                }
+            }
+        }
+        if enabled != wanted {
+            drop(audio);
+            let [mic, playback] = enabled;
+            if !mic && !playback {
+                return Err(Failure::Refused.into());
+            }
+            let source = capture_source(desired);
+            audio = Audio::open(mic, playback, desired.input, desired.output, source)?;
+        }
+        audio.set_playback_gain(desired.playback_gain);
+        audio.start()?;
+        self.media.last_capture_at = Instant::now();
+        [self.media.settings.mic, self.media.settings.playback] = enabled;
+        self.media.audio = Some(audio);
+        self.media.listen(self.media.listening)
+    }
+
+    /// Closes the device and stops each running stream that `desired` no
+    /// longer wants or has to restart.
+    async fn stop_restarted(&mut self, desired: &Settings) -> Result<()> {
         let missing_codec = [
             self.running[0].is_some() && self.media.encoder.is_none(),
             self.running[1].is_some() && self.media.listening.is_none(),
         ];
-        let [restart_mic, restart_playback] = stream_restarts(old, desired, missing_codec);
+        let restarts = stream_restarts(&self.media.settings, desired, missing_codec);
+        let wanted = [desired.mic && !desired.muted, desired.playback];
         self.media.audio.take();
         self.media.capture_block = None;
         self.media.capture_offset = 0;
         self.media.captured_len = 0;
         self.media.microphone_level = GainLimiter::new(1.0);
         self.media.pending_send = None;
-        for (stream, restart) in [
-            (Stream::Mic, restart_mic),
-            (Stream::Playback, restart_playback),
-        ] {
-            let wanted = if stream == Stream::Mic {
-                desired.mic && !desired.muted
-            } else {
-                desired.playback
-            };
-            if self.running[stream.index()].is_some() && (!wanted || restart) {
-                if !matches!(
-                    self.rpc(Message::Stop { stream }).await?,
-                    Message::Status { .. }
-                ) {
-                    return Err(Failure::UnexpectedReply.into());
-                }
-                if stream == Stream::Mic {
-                    self.media.encoder = None;
-                } else {
-                    self.media.listening = None;
-                }
+        for stream in Stream::ALL {
+            let index = stream.index();
+            if self.running[index].is_some() && (!wanted[index] || restarts[index]) {
+                self.stop_stream(stream).await?;
             }
         }
-        self.media.settings = desired.clone();
-        self.direction_errors = [None, None];
-        let mut mic = desired.mic && !desired.muted;
-        let mut playback = desired.playback;
-        if !mic && !playback {
-            return Ok(());
-        }
-        let sources = capture_sources(desired);
-        let mut opened = Audio::open(mic, playback, desired.input, desired.output, sources[0]);
+        Ok(())
+    }
+
+    /// Opens the device for `wanted` (microphone, playback). If both cannot
+    /// open together, keeps the one that opens and records why the other did
+    /// not; the result says which directions are open.
+    fn open_audio(&mut self, desired: &Settings, wanted: [bool; 2]) -> Result<(Audio, [bool; 2])> {
+        let open = |mic, playback, source| {
+            Audio::open(mic, playback, desired.input, desired.output, source)
+        };
+        let [mic, playback] = wanted;
+        let source = capture_source(desired);
+        let mut opened = open(mic, playback, source);
         if mic {
-            for &fallback in &sources[1..] {
+            for fallback in capture_sources(desired).into_iter().skip(1) {
                 if opened.is_ok() {
                     break;
                 }
-                opened = Audio::open(mic, playback, desired.input, desired.output, fallback);
+                opened = open(mic, playback, fallback);
             }
         }
-        let mut audio = match opened {
-            Ok(a) => a,
-            Err(e) if mic && playback => {
-                match Audio::open(true, false, desired.input, desired.output, source) {
-                    Ok(a) => {
-                        playback = false;
-                        self.direction_errors[1] = Some(Failure::of(e.as_ref()));
-                        a
-                    }
-                    Err(input_error) => {
-                        mic = false;
-                        self.direction_errors[0] = Some(Failure::of(input_error.as_ref()));
-                        Audio::open(false, true, desired.input, desired.output, source)?
-                    }
-                }
-            }
-            Err(e) => return Err(e),
+        let error = match opened {
+            Ok(audio) => return Ok((audio, wanted)),
+            Err(error) if mic && playback => error,
+            Err(error) => return Err(error),
         };
-        for (stream, available) in [(Stream::Mic, mic), (Stream::Playback, playback)] {
-            if !available && self.running[stream.index()].is_some() {
-                if !matches!(
-                    self.rpc(Message::Stop { stream }).await?,
-                    Message::Status { .. }
-                ) {
-                    return Err(Failure::UnexpectedReply.into());
-                }
-                if stream == Stream::Mic {
-                    self.media.encoder = None;
-                } else {
-                    self.media.listening = None;
-                }
+        match open(true, false, source) {
+            Ok(audio) => {
+                self.direction_errors[1] = Some(Failure::of(error.as_ref()));
+                Ok((audio, [true, false]))
+            }
+            Err(input_error) => {
+                self.direction_errors[0] = Some(Failure::of(input_error.as_ref()));
+                Ok((open(false, true, source)?, [false, true]))
             }
         }
-        for (stream, enabled) in [(Stream::Mic, mic), (Stream::Playback, playback)] {
-            if !enabled || self.running[stream.index()].is_some() {
-                continue;
-            }
-            self.epoch = self.epoch.checked_add(1).ok_or("epoch exhausted")?;
-            let config = Config {
-                stream,
-                epoch: self.epoch,
-            };
-            match self.rpc(Message::Start(config)).await? {
-                Message::Status { running, .. } if running[stream.index()] == Some(config) => {
-                    if stream == Stream::Mic {
-                        self.media.encoder = Some(Encoder::try_new(config)?);
-                    } else {
-                        self.media.listening = Some(config);
-                    }
-                }
-                Message::Error { code } => {
-                    self.direction_errors[stream.index()] =
-                        Some(Failure::ComputerRefused { reason: code });
-                    if stream == Stream::Mic {
-                        mic = false;
-                    } else {
-                        playback = false;
-                    }
-                }
-                _ => return Err(Failure::UnexpectedReply.into()),
-            }
+    }
+
+    async fn set_muted(&mut self, muted: bool) -> Result<()> {
+        self.media.captured_len = 0;
+        if muted {
+            self.media.encoder = None;
+            // A refusal while the microphone is still starting is harmless.
+            self.rpc(Message::Stop {
+                stream: Stream::Mic,
+            })
+            .await?;
+            return Ok(());
         }
-        if mic != (desired.mic && !desired.muted) || playback != desired.playback {
-            drop(audio);
-            if !mic && !playback {
-                return Err(Failure::Refused.into());
+        let Ok(config) = self.start_stream(Stream::Mic).await? else {
+            return Err(Failure::UnexpectedReply.into());
+        };
+        self.media.encoder = Some(Encoder::try_new(config)?);
+        Ok(())
+    }
+
+    /// Starts `stream` under a fresh epoch. The inner error is the
+    /// computer's refusal.
+    async fn start_stream(&mut self, stream: Stream) -> Result<std::result::Result<Config, Code>> {
+        self.epoch = self.epoch.checked_add(1).ok_or("epoch exhausted")?;
+        let config = Config {
+            stream,
+            epoch: self.epoch,
+        };
+        match self.rpc(Message::Start(config)).await? {
+            Message::Status { running, .. } if running[stream.index()] == Some(config) => {
+                Ok(Ok(config))
             }
-            audio = Audio::open(mic, playback, desired.input, desired.output, source)?;
+            Message::Error { code } => Ok(Err(code)),
+            _ => Err(Failure::UnexpectedReply.into()),
         }
-        audio.set_playback_gain(desired.playback_gain);
-        audio.start()?;
-        self.media.last_capture_at = Instant::now();
-        self.media.settings.mic = mic;
-        self.media.settings.playback = playback;
-        self.media.audio = Some(audio);
-        self.media.listen(self.media.listening)
+    }
+
+    async fn stop_stream(&mut self, stream: Stream) -> Result<()> {
+        if !matches!(
+            self.rpc(Message::Stop { stream }).await?,
+            Message::Status { .. }
+        ) {
+            return Err(Failure::UnexpectedReply.into());
+        }
+        match stream {
+            Stream::Mic => self.media.encoder = None,
+            Stream::Playback => self.media.listening = None,
+        }
+        Ok(())
     }
 }
 
