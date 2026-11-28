@@ -435,6 +435,62 @@ struct Job {
     samples: [f32; FRAME],
     reply: tokio::sync::oneshot::Sender<Result<([f32; FRAME], Level)>>,
 }
+
+/// The pipeline on its own thread, and what it knows about the jobs so far.
+struct Voice {
+    pipeline: Pipeline,
+    generation: u64,
+    /// When replayed history warmed the pipeline; cleared by the first job.
+    warmed_at: Option<Instant>,
+}
+
+impl Voice {
+    fn warm(
+        settings: VoiceSettings,
+        history: VecDeque<[f32; FRAME]>,
+        previous_level: Option<(f32, f32)>,
+    ) -> Result<Self> {
+        let warmed_at = (!history.is_empty()).then(Instant::now);
+        let mut pipeline = Pipeline::try_new(settings)?;
+        for mut frame in history {
+            pipeline.process(&mut frame)?;
+        }
+        if let Some((gain_db, limiter)) = previous_level {
+            pipeline.level.gain_db = gain_db;
+            pipeline.level.limiter = limiter;
+        }
+        Ok(Self {
+            pipeline,
+            generation: 0,
+            warmed_at,
+        })
+    }
+
+    /// Processes the job's samples in place. History older than one frame
+    /// period no longer continues the stream, so it is dropped but the level
+    /// it reached is kept.
+    fn answer(&mut self, job: &mut Job) -> Result<Level> {
+        let obsolete_history = self
+            .warmed_at
+            .take()
+            .is_some_and(|at| job.at.saturating_duration_since(at) > Duration::from_millis(20));
+        if job.generation != self.generation {
+            self.pipeline.reset(job.settings)?;
+            self.generation = job.generation;
+        } else if obsolete_history {
+            let (gain_db, limiter) = (self.pipeline.level.gain_db, self.pipeline.level.limiter);
+            self.pipeline.reset(job.settings)?;
+            self.pipeline.level.gain_db = gain_db;
+            self.pipeline.level.limiter = limiter;
+        }
+        if job.at.elapsed() > Duration::from_millis(20) {
+            return Err("Voice processing deadline missed".into());
+        }
+        self.pipeline.configure(job.settings);
+        self.pipeline.process(&mut job.samples)?;
+        Ok(self.pipeline.level)
+    }
+}
 pub struct Worker {
     settings: VoiceSettings,
     history: VecDeque<[f32; FRAME]>,
@@ -505,7 +561,6 @@ impl Worker {
         previous_level: Option<(f32, f32)>,
     ) -> Result<Self> {
         let retained_history = history.clone();
-        let history_at = (!history.is_empty()).then(Instant::now);
         let (tx, input) = mpsc::sync_channel::<Job>(1);
         let (ready, initialized) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
@@ -513,48 +568,16 @@ impl Worker {
             .spawn(move || {
                 // Tract owns thread-local inference state. Build and use it on
                 // this worker rather than asserting Send for upstream objects.
-                let mut pipeline = match Pipeline::try_new(settings) {
-                    Ok(pipeline) => pipeline,
+                let mut voice = match Voice::warm(settings, history, previous_level) {
+                    Ok(voice) => voice,
                     Err(error) => {
                         let _ = ready.send(Err(error));
                         return;
                     }
                 };
-                for mut frame in history {
-                    if let Err(error) = pipeline.process(&mut frame) {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
-                }
-                if let Some((gain_db, limiter)) = previous_level {
-                    pipeline.level.gain_db = gain_db;
-                    pipeline.level.limiter = limiter;
-                }
                 let _ = ready.send(Ok(()));
-                let mut generation = 0;
-                let mut warmed_at = history_at;
                 while let Ok(mut job) = input.recv() {
-                    let result = (|| {
-                        let obsolete_history = warmed_at.take().is_some_and(|at| {
-                            job.at.saturating_duration_since(at) > Duration::from_millis(20)
-                        });
-                        if job.generation != generation {
-                            pipeline.reset(job.settings)?;
-                            generation = job.generation;
-                        } else if obsolete_history {
-                            let gain_db = pipeline.level.gain_db;
-                            let limiter = pipeline.level.limiter;
-                            pipeline.reset(job.settings)?;
-                            pipeline.level.gain_db = gain_db;
-                            pipeline.level.limiter = limiter;
-                        }
-                        if job.at.elapsed() > Duration::from_millis(20) {
-                            return Err("Voice processing deadline missed".into());
-                        }
-                        pipeline.configure(job.settings);
-                        pipeline.process(&mut job.samples)?;
-                        Ok((job.samples, pipeline.level))
-                    })();
+                    let result = voice.answer(&mut job).map(|level| (job.samples, level));
                     let _ = job.reply.send(result);
                 }
             })

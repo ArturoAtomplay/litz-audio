@@ -76,20 +76,7 @@ fn serve(
         .unwrap_or(Route::Mirror { name: None });
     let context = pw::context::ContextRc::new(mainloop, None)?;
     let core = context.connect_rc(None)?;
-    let _core_listener = core
-        .add_listener_local()
-        .error({
-            let mainloop = mainloop.clone();
-            move |id, _, res, message| {
-                // Route replacement can leave queued commands for a node the
-                // server has already removed (ENOENT). That is not a lost core.
-                if core_failure_requires_restart(id, res) {
-                    error!("PipeWire core error {res}: {message}");
-                    mainloop.quit();
-                }
-            }
-        })
-        .register();
+    let _core_listener = watch_core(&core, mainloop);
     let graph = Rc::new(capture::Graph::new(&core, mainloop)?);
     let wake = Wake::try_new()?;
     let (capture, opened) = capture::open(&core, &graph, &route, wake.clone())
@@ -130,25 +117,11 @@ fn serve(
     let failed = move || {
         let _ = failed.send(());
     };
-    #[cfg(feature = "test-tone")]
-    let (fixture, network) = if tone {
-        (Some(super::tone::Fixture::new(ports.mic, true)), None)
-    } else {
-        (None, Some(crate::server::start(claim, ports, failed)?))
-    };
-    #[cfg(feature = "test-tone")]
-    let streaming = fixture.as_ref().map(super::tone::Fixture::control);
-    #[cfg(feature = "test-tone")]
-    let on_streaming = move |on| {
-        if let Some(streaming) = &streaming {
-            streaming.set_streaming(on);
-        }
-    };
-    #[cfg(not(feature = "test-tone"))]
-    let (network, on_streaming) = {
-        let _ = tone;
-        (Some(crate::server::start(claim, ports, failed)?), |_| {})
-    };
+    let Started {
+        network,
+        fixture: _fixture,
+        on_streaming,
+    } = start(claim, ports, failed, tone)?;
     let microphone = Microphone::open(
         &core,
         mainloop,
@@ -162,6 +135,57 @@ fn serve(
     drop(microphone);
     control.report();
     network.map_or(Ok(()), crate::server::Network::finish)
+}
+
+fn watch_core(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) -> pw::core::Listener {
+    let mainloop = mainloop.clone();
+    core.add_listener_local()
+        .error(move |id, _, res, message| {
+            // Route replacement can leave queued commands for a node the
+            // server has already removed (ENOENT). That is not a lost core.
+            if core_failure_requires_restart(id, res) {
+                error!("PipeWire core error {res}: {message}");
+                mainloop.quit();
+            }
+        })
+        .register()
+}
+
+#[cfg(feature = "test-tone")]
+type Fixture = Option<super::tone::Fixture>;
+#[cfg(not(feature = "test-tone"))]
+type Fixture = ();
+
+struct Started {
+    network: Option<crate::server::Network>,
+    fixture: Fixture,
+    /// Told whether the microphone streams.
+    on_streaming: Box<dyn Fn(bool)>,
+}
+
+/// Starts serving phones, or with `tone` only the tone fixture.
+fn start(
+    claim: &crate::server::Claim,
+    ports: Ports,
+    failed: impl FnOnce() + Send + 'static,
+    tone: bool,
+) -> Result<Started> {
+    #[cfg(feature = "test-tone")]
+    if tone {
+        let fixture = super::tone::Fixture::new(ports.mic, true);
+        let control = fixture.control();
+        return Ok(Started {
+            network: None,
+            fixture: Some(fixture),
+            on_streaming: Box::new(move |on| control.set_streaming(on)),
+        });
+    }
+    let _ = tone;
+    Ok(Started {
+        network: Some(crate::server::start(claim, ports, failed)?),
+        fixture: Fixture::default(),
+        on_streaming: Box::new(|_| {}),
+    })
 }
 
 /// Answers the network side's capture commands on the PipeWire thread.
@@ -216,7 +240,7 @@ impl<'c> Microphone<'c> {
         mainloop: &pw::main_loop::MainLoopRc,
         control: &Arc<Control>,
         consumer: PcmConsumer,
-        mut demand: rtrb::Producer<Demand>,
+        demand: rtrb::Producer<Demand>,
         wake: Wake,
         on_streaming: impl Fn(bool) + 'static,
     ) -> Result<Self> {
@@ -238,7 +262,32 @@ impl<'c> Microphone<'c> {
                 "node.pause-on-idle" => "true",
             },
         )?;
-        let state = stream
+        let state = Self::watch(&stream, control, mainloop, on_streaming)?;
+        let process = Self::feed(&stream, control.clone(), consumer, demand, wake)?;
+        let format = format(&[spa::sys::SPA_AUDIO_CHANNEL_MONO])?;
+        let pod = spa::pod::Pod::from_bytes(&format).ok_or("format pod")?;
+        stream.connect(
+            spa::utils::Direction::Output,
+            None,
+            pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
+            &mut [pod],
+        )?;
+        Ok(Self {
+            _state: state,
+            _process: process,
+            stream,
+        })
+    }
+
+    /// Restarts litzd's PipeWire side when the source dies or the server
+    /// settles on another format; any pause resets the phone's audio.
+    fn watch(
+        stream: &pw::stream::StreamBox<'c>,
+        control: &Arc<Control>,
+        mainloop: &pw::main_loop::MainLoopRc,
+        on_streaming: impl Fn(bool) + 'static,
+    ) -> Result<pw::stream::StreamListener<()>> {
+        let listener = stream
             .add_local_listener_with_user_data(())
             .state_changed({
                 let (control, mainloop) = (control.clone(), mainloop.clone());
@@ -273,8 +322,19 @@ impl<'c> Microphone<'c> {
                 }
             })
             .register()?;
-        let control = control.clone();
-        let process = stream
+        Ok(listener)
+    }
+
+    /// Fills each buffer the server asks for with the phone's voice, on the
+    /// realtime thread.
+    fn feed(
+        stream: &pw::stream::StreamBox<'c>,
+        control: Arc<Control>,
+        consumer: PcmConsumer,
+        mut demand: rtrb::Producer<Demand>,
+        wake: Wake,
+    ) -> Result<pw::stream::StreamListener<PcmConsumer>> {
+        let listener = stream
             .add_local_listener_with_user_data(consumer)
             .process(move |stream, consumer| {
                 let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -300,19 +360,7 @@ impl<'c> Microphone<'c> {
                 wake.signal();
             })
             .register()?;
-        let format = format(&[spa::sys::SPA_AUDIO_CHANNEL_MONO])?;
-        let pod = spa::pod::Pod::from_bytes(&format).ok_or("format pod")?;
-        stream.connect(
-            spa::utils::Direction::Output,
-            None,
-            pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
-            &mut [pod],
-        )?;
-        Ok(Self {
-            _state: state,
-            _process: process,
-            stream,
-        })
+        Ok(listener)
     }
 }
 

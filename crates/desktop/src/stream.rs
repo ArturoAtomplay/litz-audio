@@ -214,11 +214,7 @@ impl<'a> Streaming<'a> {
                 changed = async { self.ports.outputs.changed().await },
                     if self.route_work.is_none() => {
                     changed.map_err(|_| "audio loop closed")?;
-                    self.route_work = Some(RouteWork::Inventory {
-                        request_id: 0,
-                        recover: true,
-                        task: inventory(self.ports),
-                    });
+                    self.list_outputs(0, true);
                 }
                 step = optional(self.voice_change.as_mut().map(next_step)) => {
                     self.voice_step(step).await?;
@@ -333,36 +329,8 @@ impl<'a> Streaming<'a> {
                 VoiceStep::Prepared(prepared),
             ) => {
                 let prepared = prepared.map_err(|e| e.to_string()).and_then(|r| r);
-                let routing = matches!(self.route_work, Some(RouteWork::Apply { .. }));
-                let next = match prepared {
-                    Ok(next) if self.session.revision == expected && !routing => next,
-                    Ok(next) => {
-                        retire(next);
-                        return self.error(request_id, Code::RevisionConflict).await;
-                    }
-                    Err(_) => return self.error(request_id, Code::Invalid).await,
-                };
-                let saved = crate::settings::Settings {
-                    revision: self
-                        .ports
-                        .revision
-                        .checked_add(1)
-                        .ok_or("settings revision exhausted")?,
-                    route: Some(self.ports.route.clone()),
-                    label: self.ports.label.clone(),
-                    voice: settings,
-                };
-                let task = tokio::task::spawn_blocking(move || {
-                    crate::settings::save(&saved).map_err(|e| e.to_string())
-                });
-                self.voice_change = Some(VoiceChange::Committing {
-                    request_id,
-                    settings,
-                    expected,
-                    next,
-                    task,
-                });
-                Ok(())
+                self.voice_prepared(request_id, settings, expected, prepared)
+                    .await
             }
             (
                 Some(VoiceChange::Committing {
@@ -382,39 +350,91 @@ impl<'a> Streaming<'a> {
                     retire(next);
                     return self.error(request_id, Code::Invalid).await;
                 }
-                if let Some(mut next) = next {
-                    if let Some(old) = &self.voice {
-                        next.transition_from(old);
-                    }
-                    retire(self.voice.replace(next));
-                } else if let Some(current) = &mut self.voice {
-                    current.configure(settings);
-                }
-                // Keep the pending PCM tail: dropping it splices the waveform.
-                let revision = self
-                    .ports
-                    .revision
-                    .checked_add(1)
-                    .ok_or("settings revision exhausted")?;
-                self.ports.voice = settings;
-                self.ports.revision = revision;
-                self.session.revision = revision;
-                self.reply(request_id, self.status()).await
+                self.voice_committed(request_id, settings, next).await
             }
             _ => Err("voice change out of order".into()),
         }
     }
 
-    fn output_moved(&mut self, open: bool) {
-        if !open {
-            self.lose_capture();
-            return;
+    async fn voice_prepared(
+        &mut self,
+        request_id: u32,
+        settings: VoiceSettings,
+        expected: u64,
+        prepared: std::result::Result<Option<Worker>, String>,
+    ) -> Result<()> {
+        let routing = matches!(self.route_work, Some(RouteWork::Apply { .. }));
+        let next = match prepared {
+            Ok(next) if self.session.revision == expected && !routing => next,
+            Ok(next) => {
+                retire(next);
+                return self.error(request_id, Code::RevisionConflict).await;
+            }
+            Err(_) => return self.error(request_id, Code::Invalid).await,
+        };
+        let saved = crate::settings::Settings {
+            revision: self.next_revision()?,
+            route: Some(self.ports.route.clone()),
+            label: self.ports.label.clone(),
+            voice: settings,
+        };
+        let task = tokio::task::spawn_blocking(move || {
+            crate::settings::save(&saved).map_err(|e| e.to_string())
+        });
+        self.voice_change = Some(VoiceChange::Committing {
+            request_id,
+            settings,
+            expected,
+            next,
+            task,
+        });
+        Ok(())
+    }
+
+    async fn voice_committed(
+        &mut self,
+        request_id: u32,
+        settings: VoiceSettings,
+        next: Option<Worker>,
+    ) -> Result<()> {
+        if let Some(mut next) = next {
+            if let Some(old) = &self.voice {
+                next.transition_from(old);
+            }
+            retire(self.voice.replace(next));
+        } else if let Some(current) = &mut self.voice {
+            current.configure(settings);
         }
+        // Keep the pending PCM tail: dropping it splices the waveform.
+        let revision = self.next_revision()?;
+        self.ports.voice = settings;
+        self.ports.revision = revision;
+        self.session.revision = revision;
+        self.reply(request_id, self.status()).await
+    }
+
+    fn next_revision(&self) -> Result<u64> {
+        Ok(self
+            .ports
+            .revision
+            .checked_add(1)
+            .ok_or("settings revision exhausted")?)
+    }
+
+    fn list_outputs(&mut self, request_id: u32, recover: bool) {
         self.route_work = Some(RouteWork::Inventory {
-            request_id: 0,
-            recover: false,
+            request_id,
+            recover,
             task: inventory(self.ports),
         });
+    }
+
+    fn output_moved(&mut self, open: bool) {
+        if open {
+            self.list_outputs(0, false);
+        } else {
+            self.lose_capture();
+        }
     }
 
     fn listed_again(&self, endpoints: &[Endpoint]) -> bool {
@@ -445,10 +465,7 @@ impl<'a> Streaming<'a> {
                 self.advertised.voice_runtime = self.voice_runtime();
                 self.reply(request_id, self.capabilities()).await?;
                 if back {
-                    self.route_work = Some(RouteWork::Reopen {
-                        start: None,
-                        task: open_capture(self.ports, self.ports.route.clone()),
-                    });
+                    self.reopen(None);
                 }
                 Ok(())
             }
@@ -465,52 +482,59 @@ impl<'a> Streaming<'a> {
                     warning!("route applied but settings persistence failed: {error}");
                 }
                 self.ports.label = label(&route, &self.advertised.endpoints);
-                install_capture(self.ports, route, next);
-                self.lost = false;
+                self.install(route, next);
                 info!("output set to {}", self.describe());
-                self.ports.revision = self
-                    .ports
-                    .revision
-                    .checked_add(1)
-                    .ok_or("settings revision exhausted")?;
+                self.ports.revision = self.next_revision()?;
                 self.session.revision = self.ports.revision;
-                self.captured_frames = 0;
                 self.sender = MediaSender::default();
                 self.reply(request_id, self.status()).await
             }
             (Some(RouteWork::Reopen { start, .. }), RouteDone::Reopen(reopened)) => {
-                let route = self.ports.route.clone();
-                match reopened {
-                    Ok(Some(next)) => {
-                        install_capture(self.ports, route, next);
-                        self.lost = false;
-                        self.captured_frames = 0;
-                        if start.is_none() {
-                            if capture_active(self.ports, true).await.is_ok() {
-                                info!("capturing {} again", self.describe());
-                            } else {
-                                self.drop_capture();
-                            }
-                        }
-                    }
-                    Ok(None) => self.drop_capture(),
-                    Err(error) => {
-                        warning!("capture route unavailable: {error}");
-                        self.drop_capture();
-                    }
-                }
+                self.capture_reopened(start.is_none(), reopened).await;
                 if let Some((request_id, config)) = start {
                     let reply = self.start_playback(config).await?;
                     self.reply(request_id, reply).await?;
                 }
-                self.route_work = Some(RouteWork::Inventory {
-                    request_id: 0,
-                    recover: false,
-                    task: inventory(self.ports),
-                });
+                self.list_outputs(0, false);
                 Ok(())
             }
             _ => Err("route work out of order".into()),
+        }
+    }
+
+    fn reopen(&mut self, start: Option<(u32, Config)>) {
+        self.route_work = Some(RouteWork::Reopen {
+            start,
+            task: open_capture(self.ports, self.ports.route.clone()),
+        });
+    }
+
+    fn install(&mut self, route: Route, next: CaptureRoute) {
+        install_capture(self.ports, route, next);
+        self.lost = false;
+        self.captured_frames = 0;
+    }
+
+    /// While listening, a reopened capture starts at once; one that will not
+    /// start is as good as gone.
+    async fn capture_reopened(&mut self, listening: bool, reopened: Result<Option<CaptureRoute>>) {
+        match reopened {
+            Ok(Some(next)) => {
+                self.install(self.ports.route.clone(), next);
+                if !listening {
+                    return;
+                }
+                if capture_active(self.ports, true).await.is_ok() {
+                    info!("capturing {} again", self.describe());
+                } else {
+                    self.drop_capture();
+                }
+            }
+            Ok(None) => self.drop_capture(),
+            Err(error) => {
+                warning!("capture route unavailable: {error}");
+                self.drop_capture();
+            }
         }
     }
 
@@ -526,11 +550,7 @@ impl<'a> Streaming<'a> {
             Message::GetOwnership {} => self.hub.status(self.c),
             Message::GetState {} => self.status(),
             Message::Capabilities { .. } => {
-                self.route_work = Some(RouteWork::Inventory {
-                    request_id: id,
-                    recover: false,
-                    task: inventory(self.ports),
-                });
+                self.list_outputs(id, false);
                 return Ok(None);
             }
             Message::Start(config) => match self.start(id, config).await? {
@@ -596,10 +616,7 @@ impl<'a> Streaming<'a> {
             .is_none_or(|capture| capture.fault.load(Ordering::Acquire))
             || !self.activate_capture().await
         {
-            self.route_work = Some(RouteWork::Reopen {
-                start: Some((request_id, config)),
-                task: open_capture(self.ports, self.ports.route.clone()),
-            });
+            self.reopen(Some((request_id, config)));
             return Ok(None);
         }
         self.begin_playback(config, encoder).map(Some)
@@ -889,10 +906,7 @@ impl<'a> Streaming<'a> {
         if self.lost && self.route_work.is_none() {
             self.lost = false;
             if self.encoder.is_some() && self.ports.capture.is_none() {
-                self.route_work = Some(RouteWork::Reopen {
-                    start: None,
-                    task: open_capture(self.ports, self.ports.route.clone()),
-                });
+                self.reopen(None);
             }
         }
     }

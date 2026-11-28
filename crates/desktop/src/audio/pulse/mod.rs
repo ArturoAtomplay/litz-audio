@@ -215,9 +215,9 @@ struct Microphone {
 impl Microphone {
     fn open(
         server: &mut Server,
-        mut consumer: pcm::PcmConsumer,
+        consumer: pcm::PcmConsumer,
         control: Arc<Control>,
-        mut demand: rtrb::Producer<Demand>,
+        demand: rtrb::Producer<Demand>,
         wake: Wake,
     ) -> Result<Self> {
         let sink = server.load(
@@ -244,69 +244,7 @@ impl Microphone {
             }
         };
         let modules = [sink, source];
-        let opened = (|| {
-            let spec = Spec {
-                format: Format::F32le,
-                rate: pcm::RATE,
-                channels: 1,
-            };
-            let mut props = Proplist::new().ok_or("PulseAudio properties")?;
-            let _ = props.set_str(properties::MEDIA_ROLE, "phone");
-            let stream = Rc::new(RefCell::new(
-                Stream::new_with_proplist(
-                    &mut server.context,
-                    "Litz Microphone",
-                    &spec,
-                    None,
-                    &mut props,
-                )
-                .ok_or("PulseAudio microphone stream")?,
-            ));
-            let frame = size_of::<f32>() as u32;
-            let attr = BufferAttr {
-                maxlength: u32::MAX,
-                tlength: 1024 * frame,
-                prebuf: 0,
-                minreq: 256 * frame,
-                fragsize: u32::MAX,
-            };
-            let writer = Rc::downgrade(&stream);
-            let mut bytes = [0u8; pcm::CAPACITY * 4];
-            control.format_ready.store(true, Ordering::Release);
-            stream
-                .borrow_mut()
-                .set_write_callback(Some(Box::new(move |requested| {
-                    let Some(stream) = writer.upgrade() else {
-                        return;
-                    };
-                    let reset = control.reset.load(Ordering::Acquire);
-                    let frames = (requested / size_of::<f32>()) as u64;
-                    let size = render(&mut consumer, &control, &mut bytes, frames);
-                    if size == 0 {
-                        return;
-                    }
-                    let _ = stream
-                        .borrow_mut()
-                        .write_copy(&bytes[..size], 0, SeekMode::Relative);
-                    let _ = demand.push(Demand {
-                        frames: size / size_of::<f32>(),
-                        at: Instant::now(),
-                        reset,
-                    });
-                    wake.signal();
-                })));
-            stream.borrow_mut().connect_playback(
-                Some(MIC_SINK),
-                Some(&attr),
-                StreamFlags::DONT_MOVE | StreamFlags::ADJUST_LATENCY,
-                None,
-                None,
-            )?;
-            let ready = stream.clone();
-            server.settle(|| ready.borrow().get_state() == StreamState::Ready)?;
-            Ok::<_, Box<dyn std::error::Error>>(stream)
-        })();
-        match opened {
+        match Self::feed(server, consumer, control, demand, wake) {
             Ok(stream) => Ok(Self { stream, modules }),
             Err(error) => {
                 for module in modules {
@@ -316,6 +254,75 @@ impl Microphone {
                 Err(error)
             }
         }
+    }
+
+    /// The playback stream that plays the phone's voice into the sink.
+    fn feed(
+        server: &mut Server,
+        mut consumer: pcm::PcmConsumer,
+        control: Arc<Control>,
+        mut demand: rtrb::Producer<Demand>,
+        wake: Wake,
+    ) -> Result<Rc<RefCell<Stream>>> {
+        let spec = Spec {
+            format: Format::F32le,
+            rate: pcm::RATE,
+            channels: 1,
+        };
+        let mut props = Proplist::new().ok_or("PulseAudio properties")?;
+        let _ = props.set_str(properties::MEDIA_ROLE, "phone");
+        let stream = Stream::new_with_proplist(
+            &mut server.context,
+            "Litz Microphone",
+            &spec,
+            None,
+            &mut props,
+        )
+        .ok_or("PulseAudio microphone stream")?;
+        let stream = Rc::new(RefCell::new(stream));
+        let writer = Rc::downgrade(&stream);
+        let mut bytes = [0u8; pcm::CAPACITY * 4];
+        control.format_ready.store(true, Ordering::Release);
+        stream
+            .borrow_mut()
+            .set_write_callback(Some(Box::new(move |requested| {
+                let Some(stream) = writer.upgrade() else {
+                    return;
+                };
+                let reset = control.reset.load(Ordering::Acquire);
+                let frames = (requested / size_of::<f32>()) as u64;
+                let size = render(&mut consumer, &control, &mut bytes, frames);
+                if size == 0 {
+                    return;
+                }
+                let _ = stream
+                    .borrow_mut()
+                    .write_copy(&bytes[..size], 0, SeekMode::Relative);
+                let _ = demand.push(Demand {
+                    frames: size / size_of::<f32>(),
+                    at: Instant::now(),
+                    reset,
+                });
+                wake.signal();
+            })));
+        let frame = size_of::<f32>() as u32;
+        let attr = BufferAttr {
+            maxlength: u32::MAX,
+            tlength: 1024 * frame,
+            prebuf: 0,
+            minreq: 256 * frame,
+            fragsize: u32::MAX,
+        };
+        stream.borrow_mut().connect_playback(
+            Some(MIC_SINK),
+            Some(&attr),
+            StreamFlags::DONT_MOVE | StreamFlags::ADJUST_LATENCY,
+            None,
+            None,
+        )?;
+        let ready = stream.clone();
+        server.settle(|| ready.borrow().get_state() == StreamState::Ready)?;
+        Ok(stream)
     }
 
     fn alive(&self) -> bool {

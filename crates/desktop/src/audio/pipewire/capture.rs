@@ -178,6 +178,24 @@ impl Graph {
         self.state.borrow().changed.subscribe()
     }
 
+    /// What a capture of `route` follows, and the output it starts on.
+    fn target(&self, route: &Route) -> Result<(Target, Option<String>)> {
+        let state = self.state.borrow();
+        Ok(match route {
+            Route::PhoneOnly => (Target::Speaker, None),
+            Route::Mirror { name: None } => (Target::Follow, state.followed()),
+            Route::Mirror { name: Some(name) } => {
+                let id = state
+                    .sinks
+                    .iter()
+                    .find(|(_, sink)| &sink.name == name && !ours(name))
+                    .map(|(id, _)| *id)
+                    .ok_or("the chosen output is gone")?;
+                (Target::Sink(id), Some(name.clone()))
+            }
+        })
+    }
+
     pub fn endpoints(&self) -> Vec<Endpoint> {
         self.state
             .borrow()
@@ -265,48 +283,9 @@ pub fn open(
     route: &Route,
     wake: Wake,
 ) -> Result<(Capture, CaptureRoute)> {
-    let mut props = properties! {
-        "node.name" => "litz.capture", "media.type" => "Audio", "media.category" => "Capture",
-        "media.role" => "Music", "audio.channels" => "2", "audio.position" => "[ FL FR ]",
-        "node.latency" => "512/48000", "node.pause-on-idle" => "true",
-    };
-    let (target, output) = match route {
-        Route::PhoneOnly => {
-            props.insert("node.name", "litz.speaker");
-            props.insert("node.description", "Litz Phone Speaker");
-            props.insert("media.class", "Audio/Sink");
-            props.insert("media.category", "Playback");
-            props.insert("node.virtual", "true");
-            props.insert("node.autoconnect", "false");
-            (Target::Speaker, None)
-        }
-        // WirePlumber links a stream without a target to the default sink,
-        // moves it when the default changes, and with node.linger waits for
-        // a sink instead of failing the stream while there is none.
-        Route::Mirror { name: None } => {
-            props.insert("stream.capture.sink", "true");
-            props.insert("node.autoconnect", "true");
-            props.insert("node.linger", "true");
-            (Target::Follow, graph.state.borrow().followed())
-        }
-        Route::Mirror { name: Some(name) } => {
-            let id = graph
-                .state
-                .borrow()
-                .sinks
-                .iter()
-                .find(|(_, sink)| &sink.name == name && !ours(name))
-                .map(|(id, _)| *id)
-                .ok_or("the chosen output is gone")?;
-            props.insert("target.object", name.as_str());
-            props.insert("stream.capture.sink", "true");
-            props.insert("node.autoconnect", "true");
-            props.insert("node.dont-reconnect", "true");
-            props.insert("node.dont-fallback", "true");
-            (Target::Sink(id), Some(name.clone()))
-        }
-    };
-    let stream = pw::stream::StreamRc::new(core.clone(), "Litz Playback Capture", props)?;
+    let (target, output) = graph.target(route)?;
+    let stream =
+        pw::stream::StreamRc::new(core.clone(), "Litz Playback Capture", properties(route))?;
     let fault = Arc::new(AtomicBool::new(false));
     let (producer, samples) = rtrb::RingBuffer::new(CAPACITY);
     let listener = listen(&stream, producer, fault.clone(), wake.clone())?;
@@ -339,6 +318,40 @@ pub fn open(
         resolved: output,
     };
     Ok((capture, route))
+}
+
+fn properties(route: &Route) -> pw::properties::PropertiesBox {
+    let mut props = properties! {
+        "node.name" => "litz.capture", "media.type" => "Audio", "media.category" => "Capture",
+        "media.role" => "Music", "audio.channels" => "2", "audio.position" => "[ FL FR ]",
+        "node.latency" => "512/48000", "node.pause-on-idle" => "true",
+    };
+    match route {
+        Route::PhoneOnly => {
+            props.insert("node.name", "litz.speaker");
+            props.insert("node.description", "Litz Phone Speaker");
+            props.insert("media.class", "Audio/Sink");
+            props.insert("media.category", "Playback");
+            props.insert("node.virtual", "true");
+            props.insert("node.autoconnect", "false");
+        }
+        // WirePlumber links a stream without a target to the default sink,
+        // moves it when the default changes, and with node.linger waits for
+        // a sink instead of failing the stream while there is none.
+        Route::Mirror { name: None } => {
+            props.insert("stream.capture.sink", "true");
+            props.insert("node.autoconnect", "true");
+            props.insert("node.linger", "true");
+        }
+        Route::Mirror { name: Some(name) } => {
+            props.insert("target.object", name.as_str());
+            props.insert("stream.capture.sink", "true");
+            props.insert("node.autoconnect", "true");
+            props.insert("node.dont-reconnect", "true");
+            props.insert("node.dont-fallback", "true");
+        }
+    }
+    props
 }
 
 fn listen(

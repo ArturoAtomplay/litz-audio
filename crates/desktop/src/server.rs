@@ -207,25 +207,7 @@ async fn listen(
                     let _ = incoming.retry();
                     continue;
                 }
-                let ports = ports.clone();
-                let hub = hub.clone();
-                workers.spawn(async move {
-                    let Ok(Ok(c)) =
-                        tokio::time::timeout(Duration::from_secs(5), incoming).await
-                    else {
-                        return;
-                    };
-                    let result = match hub.register(&c) {
-                        Ok(()) => serve_connection(&c, &hub, &ports).await,
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = &result {
-                        debug!("connection from {} closed: {error}", c.remote_address());
-                    }
-                    hub.release(&c);
-                    hub.unregister(&c);
-                    c.close(if result.is_ok() { close::ENDED } else { close::FAILED }, b"session ended");
-                });
+                workers.spawn(serve_incoming(incoming, hub.clone(), ports.clone()));
             }
         }
     }
@@ -234,6 +216,31 @@ async fn listen(
     workers.shutdown().await;
 
     Ok(())
+}
+
+async fn serve_incoming(
+    incoming: quinn::Incoming,
+    hub: Arc<Hub>,
+    ports: Arc<tokio::sync::Mutex<Ports>>,
+) {
+    let Ok(Ok(c)) = tokio::time::timeout(Duration::from_secs(5), incoming).await else {
+        return;
+    };
+    let result = match hub.register(&c) {
+        Ok(()) => serve_connection(&c, &hub, &ports).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = &result {
+        debug!("connection from {} closed: {error}", c.remote_address());
+    }
+    hub.release(&c);
+    hub.unregister(&c);
+    let code = if result.is_ok() {
+        close::ENDED
+    } else {
+        close::FAILED
+    };
+    c.close(code, b"session ended");
 }
 
 async fn serve_connection(
@@ -314,15 +321,11 @@ async fn serve_phone(
     cert: &[u8],
     first: u32,
 ) -> transport::Result<()> {
-    control
-        .write(&Record::new(
-            first,
-            Message::Status {
-                revision: 0,
-                running: [None; 2],
-            },
-        ))
-        .await?;
+    let idle = || Message::Status {
+        revision: 0,
+        running: [None; 2],
+    };
+    control.write(&Record::new(first, idle())).await?;
     loop {
         let request = control.read().await?;
         if !hub.trusted(cert) {
@@ -330,10 +333,7 @@ async fn serve_phone(
         }
         let message = match request.message {
             Message::GetOwnership {} | Message::Release {} => hub.status(c),
-            Message::GetState {} => Message::Status {
-                revision: 0,
-                running: [None; 2],
-            },
+            Message::GetState {} => idle(),
             Message::Capabilities { .. } => {
                 let desktop = if let Ok(mut available) = ports.try_lock() {
                     Some(desktop_routes(&mut available).await)
@@ -351,29 +351,16 @@ async fn serve_phone(
             } => {
                 let lease = hub.acquire(cert, c, expected_generation)?;
                 if matches!(lease, Message::Ownership { owned: true, .. }) {
-                    let mut audio = tokio::select! { p = ports.lock() => p, _ = c.closed() => return Err("cancelled acquisition".into()) };
-                    if c.close_reason().is_some() {
-                        return Err("cancelled acquisition".into());
-                    }
-                    control
-                        .write(&Record::new(request.request_id, lease))
-                        .await?;
-                    let result = crate::stream::run(c, control, &mut audio, hub).await;
-                    audio.reset.store(true, Ordering::Release);
-                    if audio.capture.is_some() {
-                        let _ = capture_active(&audio, false).await;
-                    }
-                    hub.release(c);
-                    drop(audio);
-                    match result? {
+                    match own_audio(c, control, hub, ports, request.request_id, lease).await? {
                         Exit::Released(id) => {
                             control.write(&Record::new(id, hub.status(c))).await?;
                             continue;
                         }
                         Exit::Unpaired => return Ok(()),
                     }
+                } else {
+                    lease
                 }
-                lease
             }
             _ => Message::Error {
                 code: Code::Unsupported,
@@ -383,6 +370,33 @@ async fn serve_phone(
             .write(&Record::new(request.request_id, message))
             .await?;
     }
+}
+
+/// Holds the audio for this phone from the granted `lease` until it lets go.
+async fn own_audio(
+    c: &quinn::Connection,
+    control: &mut Control,
+    hub: &Arc<Hub>,
+    ports: &tokio::sync::Mutex<Ports>,
+    request_id: u32,
+    lease: Message,
+) -> transport::Result<Exit> {
+    let cancelled = || -> transport::Result<Exit> { Err("cancelled acquisition".into()) };
+    let mut audio = tokio::select! {
+        audio = ports.lock() => audio,
+        _ = c.closed() => return cancelled(),
+    };
+    if c.close_reason().is_some() {
+        return cancelled();
+    }
+    control.write(&Record::new(request_id, lease)).await?;
+    let result = crate::stream::run(c, control, &mut audio, hub).await;
+    audio.reset.store(true, Ordering::Release);
+    if audio.capture.is_some() {
+        let _ = capture_active(&audio, false).await;
+    }
+    hub.release(c);
+    result
 }
 
 pub fn available_suppression() -> Vec<Suppression> {
@@ -413,18 +427,7 @@ async fn pair(
         return Err("invalid pairing request".into());
     }
     let _permit = hub.begin_pairing()?;
-    let mut nonce = [0; 32];
-    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
-    control
-        .write(&Record::new(request_id, Message::PairNonce { nonce }))
-        .await?;
-    let reveal = tokio::time::timeout(Duration::from_secs(10), control.read()).await??;
-    let Message::PairReveal { nonce: phone_nonce } = reveal.message else {
-        return Err("pairing reveal missing".into());
-    };
-    if litz_core::session::commitment(&phone_nonce) != commitment {
-        return Err("pairing commitment mismatch".into());
-    }
+    let (nonce, phone_nonce) = exchange_nonces(control, request_id, commitment).await?;
     let who = format!("\"{name}\" ({})", phone_id(&cert));
     info!("{who} asks to pair from {}", c.remote_address().ip());
     let code =
@@ -450,38 +453,8 @@ async fn pair(
         info!("{who} cancelled pairing");
         return Err("pairing cancelled".into());
     }
-    let refused = if replaces.is_some() {
-        PairOutcome::Full
-    } else {
-        PairOutcome::Declined
-    };
-    let outcome = match allowed {
-        None => {
-            warning!("could not ask whether to pair {who}: no prompt can be shown");
-            PairOutcome::Unavailable
-        }
-        Some(Answer::Unanswered) => {
-            info!("nobody answered whether to pair {who}");
-            refused
-        }
-        Some(Answer::Declined) => {
-            info!("declined {who}");
-            refused
-        }
-        Some(Answer::Allowed) => match hub
-            .approve(&cert, &name, replaces.map(|(cert, ..)| cert))
-            .await
-        {
-            Ok(()) => {
-                info!("paired {who}");
-                PairOutcome::Accepted
-            }
-            Err(error) => {
-                warning!("could not save approved phone \"{name}\": {error}");
-                PairOutcome::Cancelled
-            }
-        },
-    };
+    let replaced = replaces.map(|(cert, ..)| cert);
+    let outcome = settle(hub, &cert, &name, &who, replaced, allowed).await;
     control
         .write(&Record::new(
             request_id,
@@ -495,6 +468,69 @@ async fn pair(
     } else {
         Err("pairing declined".into())
     }
+}
+
+/// Saves the phone if the person allowed it. `replaced` is the phone it
+/// takes the place of when every slot is in use.
+async fn settle(
+    hub: &Arc<Hub>,
+    cert: &[u8],
+    name: &str,
+    who: &str,
+    replaced: Option<Vec<u8>>,
+    answer: Option<Answer>,
+) -> PairOutcome {
+    let refused = if replaced.is_some() {
+        PairOutcome::Full
+    } else {
+        PairOutcome::Declined
+    };
+    match answer {
+        None => {
+            warning!("could not ask whether to pair {who}: no prompt can be shown");
+            PairOutcome::Unavailable
+        }
+        Some(Answer::Unanswered) => {
+            info!("nobody answered whether to pair {who}");
+            refused
+        }
+        Some(Answer::Declined) => {
+            info!("declined {who}");
+            refused
+        }
+        Some(Answer::Allowed) => match hub.approve(cert, name, replaced).await {
+            Ok(()) => {
+                info!("paired {who}");
+                PairOutcome::Accepted
+            }
+            Err(error) => {
+                warning!("could not save approved phone \"{name}\": {error}");
+                PairOutcome::Cancelled
+            }
+        },
+    }
+}
+
+/// Sends this computer's nonce and checks the phone's reveal against the
+/// commitment it sent first. Returns (ours, the phone's).
+async fn exchange_nonces(
+    control: &mut Control,
+    request_id: u32,
+    commitment: [u8; 32],
+) -> transport::Result<([u8; 32], [u8; 32])> {
+    let mut nonce = [0; 32];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    control
+        .write(&Record::new(request_id, Message::PairNonce { nonce }))
+        .await?;
+    let reveal = tokio::time::timeout(Duration::from_secs(10), control.read()).await??;
+    let Message::PairReveal { nonce: phone_nonce } = reveal.message else {
+        return Err("pairing reveal missing".into());
+    };
+    if litz_core::session::commitment(&phone_nonce) != commitment {
+        return Err("pairing commitment mismatch".into());
+    }
+    Ok((nonce, phone_nonce))
 }
 
 /// An audio-thread operation that no longer borrows `Ports`, so the media
