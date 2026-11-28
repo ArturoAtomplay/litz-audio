@@ -852,19 +852,44 @@ impl Connected {
             );
         if reusable {
             if desired.mic && self.media.settings.muted != desired.muted {
-                self.set_muted(desired.muted).await?;
+                if desired.muted {
+                    self.mute().await?;
+                } else {
+                    self.unmute().await?;
+                }
             }
             self.media.settings = desired.clone();
             return Ok(());
         }
-        self.stop_restarted(desired).await?;
+        let wanted = [desired.mic && !desired.muted, desired.playback];
+        self.stop_restarted(desired, wanted).await?;
         self.media.settings = desired.clone();
         self.direction_errors = [None, None];
-        let wanted = [desired.mic && !desired.muted, desired.playback];
         if wanted == [false, false] {
             return Ok(());
         }
         let (mut audio, mut enabled) = self.open_audio(desired, wanted)?;
+        self.run_streams(&mut enabled).await?;
+        if enabled != wanted {
+            drop(audio);
+            let [mic, playback] = enabled;
+            if !mic && !playback {
+                return Err(Failure::Refused.into());
+            }
+            let source = capture_source(desired);
+            audio = Audio::open(mic, playback, desired.input, desired.output, source)?;
+        }
+        audio.set_playback_gain(desired.playback_gain);
+        audio.start()?;
+        self.media.last_capture_at = Instant::now();
+        [self.media.settings.mic, self.media.settings.playback] = enabled;
+        self.media.audio = Some(audio);
+        self.media.listen(self.media.listening)
+    }
+
+    /// Stops the running streams `enabled` leaves out and starts the rest. A
+    /// stream the computer refuses is cleared from `enabled`.
+    async fn run_streams(&mut self, enabled: &mut [bool; 2]) -> Result<()> {
         for stream in Stream::ALL {
             if !enabled[stream.index()] && self.running[stream.index()].is_some() {
                 self.stop_stream(stream).await?;
@@ -886,32 +911,17 @@ impl Connected {
                 }
             }
         }
-        if enabled != wanted {
-            drop(audio);
-            let [mic, playback] = enabled;
-            if !mic && !playback {
-                return Err(Failure::Refused.into());
-            }
-            let source = capture_source(desired);
-            audio = Audio::open(mic, playback, desired.input, desired.output, source)?;
-        }
-        audio.set_playback_gain(desired.playback_gain);
-        audio.start()?;
-        self.media.last_capture_at = Instant::now();
-        [self.media.settings.mic, self.media.settings.playback] = enabled;
-        self.media.audio = Some(audio);
-        self.media.listen(self.media.listening)
+        Ok(())
     }
 
     /// Closes the device and stops each running stream that `desired` no
     /// longer wants or has to restart.
-    async fn stop_restarted(&mut self, desired: &Settings) -> Result<()> {
+    async fn stop_restarted(&mut self, desired: &Settings, wanted: [bool; 2]) -> Result<()> {
         let missing_codec = [
             self.running[0].is_some() && self.media.encoder.is_none(),
             self.running[1].is_some() && self.media.listening.is_none(),
         ];
         let restarts = stream_restarts(&self.media.settings, desired, missing_codec);
-        let wanted = [desired.mic && !desired.muted, desired.playback];
         self.media.audio.take();
         self.media.capture_block = None;
         self.media.capture_offset = 0;
@@ -962,17 +972,19 @@ impl Connected {
         }
     }
 
-    async fn set_muted(&mut self, muted: bool) -> Result<()> {
+    async fn mute(&mut self) -> Result<()> {
         self.media.captured_len = 0;
-        if muted {
-            self.media.encoder = None;
-            // A refusal while the microphone is still starting is harmless.
-            self.rpc(Message::Stop {
-                stream: Stream::Mic,
-            })
-            .await?;
-            return Ok(());
-        }
+        self.media.encoder = None;
+        // A refusal while the microphone is still starting is harmless.
+        self.rpc(Message::Stop {
+            stream: Stream::Mic,
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn unmute(&mut self) -> Result<()> {
+        self.media.captured_len = 0;
         let Ok(config) = self.start_stream(Stream::Mic).await? else {
             return Err(Failure::UnexpectedReply.into());
         };
