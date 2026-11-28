@@ -168,45 +168,50 @@ mod notification {
                 ),
             )
             .await?;
-        let answer = async {
-            while let Some(message) = signals.next().await {
-                let header = message.header();
-                match header.member().map(|member| member.as_str()) {
-                    Some("ActionInvoked") => {
-                        if let Ok((signal_id, action)) =
-                            message.body().deserialize::<(u32, String)>()
-                            && signal_id == id
-                        {
-                            return if action == "allow" {
-                                Answer::Allowed
-                            } else {
-                                Answer::Declined
-                            };
-                        }
-                    }
-                    Some("NotificationClosed") => {
-                        if let Ok((signal_id, reason)) = message.body().deserialize::<(u32, u32)>()
-                            && signal_id == id
-                        {
-                            return if reason == DISMISSED_BY_USER {
-                                Answer::Declined
-                            } else {
-                                Answer::Unanswered
-                            };
-                        }
-                    }
-                    _ => (),
-                }
-            }
-            Answer::Unanswered
-        };
         tokio::select! {
-            answer = answer => return Ok(answer),
+            answer = answer(&mut signals, id) => return Ok(answer),
             _ = tokio::time::sleep(APPROVAL_WINDOW) => {}
             _ = abandoned => {}
         }
         let _: zbus::Result<()> = proxy.call("CloseNotification", &(id,)).await;
         Ok(Answer::Unanswered)
+    }
+
+    /// The person's answer to notification `id`. Signals that cannot be
+    /// decoded come from the bus, not from Litz, and are skipped.
+    async fn answer(
+        signals: &mut (impl futures_lite::Stream<Item = zbus::Message> + Unpin),
+        id: u32,
+    ) -> Answer {
+        while let Some(message) = signals.next().await {
+            let header = message.header();
+            match header.member().map(|member| member.as_str()) {
+                Some("ActionInvoked") => {
+                    if let Ok((signal_id, action)) = message.body().deserialize::<(u32, String)>()
+                        && signal_id == id
+                    {
+                        return if action == "allow" {
+                            Answer::Allowed
+                        } else {
+                            Answer::Declined
+                        };
+                    }
+                }
+                Some("NotificationClosed") => {
+                    if let Ok((signal_id, reason)) = message.body().deserialize::<(u32, u32)>()
+                        && signal_id == id
+                    {
+                        return if reason == DISMISSED_BY_USER {
+                            Answer::Declined
+                        } else {
+                            Answer::Unanswered
+                        };
+                    }
+                }
+                _ => (),
+            }
+        }
+        Answer::Unanswered
     }
 }
 
