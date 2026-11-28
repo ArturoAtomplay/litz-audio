@@ -21,12 +21,33 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
+internal enum class SensitivityMode {
+    Off,
+    Automatic,
+    Manual,
+}
+
+/** A voice setting the person changed and the computer has not confirmed yet. */
+internal enum class VoiceField {
+    Suppression,
+    Level,
+    EqLow,
+    EqMid,
+    EqHigh,
+    Sensitivity,
+    Threshold;
+
+    companion object {
+        val eq = listOf(EqLow, EqMid, EqHigh)
+    }
+}
+
 @Immutable
 internal data class VoicePreferences(
     val suppression: Suppression = Suppression.NONE,
     val level: Boolean = false,
     val eq: List<Int> = listOf(0, 0, 0),
-    val sensitivity: String = "off",
+    val sensitivity: SensitivityMode = SensitivityMode.Off,
     val threshold: Int = -40,
 ) {
     fun toSettings(): VoiceSettings =
@@ -36,11 +57,23 @@ internal data class VoicePreferences(
             eqDb = eq.map { it.toByte() },
             inputSensitivity =
                 when (sensitivity) {
-                    "automatic" -> InputSensitivity.Automatic
-                    "manual" -> InputSensitivity.Manual(threshold.toByte())
-                    else -> InputSensitivity.Off
+                    SensitivityMode.Automatic -> InputSensitivity.Automatic
+                    SensitivityMode.Manual -> InputSensitivity.Manual(threshold.toByte())
+                    SensitivityMode.Off -> InputSensitivity.Off
                 },
         )
+
+    /** Whether [field] differs between this and [other]. */
+    fun differs(other: VoicePreferences, field: VoiceField): Boolean =
+        when (field) {
+            VoiceField.Suppression -> suppression != other.suppression
+            VoiceField.Level -> level != other.level
+            VoiceField.EqLow,
+            VoiceField.EqMid,
+            VoiceField.EqHigh -> VoiceField.eq.indexOf(field).let { eq[it] != other.eq[it] }
+            VoiceField.Sensitivity -> sensitivity != other.sensitivity
+            VoiceField.Threshold -> threshold != other.threshold
+        }
 
     companion object {
         fun from(settings: VoiceSettings) =
@@ -49,9 +82,9 @@ internal data class VoicePreferences(
                 settings.autoLevel,
                 settings.eqDb.map { it.toInt().coerceIn(-12, 12) },
                 when (settings.inputSensitivity) {
-                    is InputSensitivity.Automatic -> "automatic"
-                    is InputSensitivity.Manual -> "manual"
-                    is InputSensitivity.Off -> "off"
+                    is InputSensitivity.Automatic -> SensitivityMode.Automatic
+                    is InputSensitivity.Manual -> SensitivityMode.Manual
+                    is InputSensitivity.Off -> SensitivityMode.Off
                 },
                 (settings.inputSensitivity as? InputSensitivity.Manual)
                     ?.v1
@@ -61,36 +94,30 @@ internal data class VoicePreferences(
     }
 }
 
-internal fun voiceChangedFields(before: VoicePreferences, after: VoicePreferences): Set<Int> =
-    buildSet {
-        if (before.suppression != after.suppression) add(0)
-        if (before.level != after.level) add(2)
-        for (index in 0..2) if (before.eq[index] != after.eq[index]) add(index + 3)
-        if (before.sensitivity != after.sensitivity) add(7)
-        if (before.threshold != after.threshold) add(8)
-    }
+internal fun voiceChangedFields(
+    before: VoicePreferences,
+    after: VoicePreferences,
+): Set<VoiceField> = VoiceField.entries.filterTo(mutableSetOf()) { before.differs(after, it) }
 
+/**
+ * The draft after the computer reported [actual]: each field the person changed keeps the draft's
+ * value until the computer shows it, and every other field takes the computer's. Also returns the
+ * fields still waiting.
+ */
 internal fun rebaseVoiceDraft(
     actual: VoicePreferences,
     draft: VoicePreferences,
-    dirty: Set<Int>,
-): Pair<VoicePreferences, Set<Int>> {
-    val pending =
-        dirty.filterTo(mutableSetOf()) { field ->
-            when (field) {
-                0 -> actual.suppression != draft.suppression
-                2 -> actual.level != draft.level
-                7 -> actual.sensitivity != draft.sensitivity
-                8 -> actual.threshold != draft.threshold
-                else -> actual.eq[field - 3] != draft.eq[field - 3]
-            }
-        }
+    dirty: Set<VoiceField>,
+): Pair<VoicePreferences, Set<VoiceField>> {
+    val pending = dirty.filterTo(mutableSetOf()) { actual.differs(draft, it) }
+    fun <T> pick(field: VoiceField, value: (VoicePreferences) -> T) =
+        value(if (field in pending) draft else actual)
     return VoicePreferences(
-        suppression = if (0 in pending) draft.suppression else actual.suppression,
-        level = if (2 in pending) draft.level else actual.level,
-        eq = List(3) { if (it + 3 in pending) draft.eq[it] else actual.eq[it] },
-        sensitivity = if (7 in pending) draft.sensitivity else actual.sensitivity,
-        threshold = if (8 in pending) draft.threshold else actual.threshold,
+        suppression = pick(VoiceField.Suppression) { it.suppression },
+        level = pick(VoiceField.Level) { it.level },
+        eq = VoiceField.eq.mapIndexed { index, field -> pick(field) { it.eq[index] } },
+        sensitivity = pick(VoiceField.Sensitivity) { it.sensitivity },
+        threshold = pick(VoiceField.Threshold) { it.threshold },
     ) to pending
 }
 
@@ -99,16 +126,15 @@ internal fun rebaseVoiceDraft(
 internal fun VoiceControls(
     computer: String?,
     revision: ULong,
-    saved: VoicePreferences,
+    actual: VoicePreferences,
     enabled: Boolean,
     supported: List<Suppression> = Suppression.entries,
     failure: UiText? = null,
     inputLevel: (() -> Float?)? = null,
     apply: (ULong, VoiceSettings) -> Unit,
 ) {
-    val actual = saved
     var draft by remember(computer) { mutableStateOf(actual) }
-    var dirty by remember(computer) { mutableStateOf(emptySet<Int>()) }
+    var dirty by remember(computer) { mutableStateOf(emptySet<VoiceField>()) }
     var sliderPending by remember(computer) { mutableStateOf(false) }
     val latestApply by rememberUpdatedState(apply)
     val latestRevision by rememberUpdatedState(revision)
@@ -184,21 +210,22 @@ internal fun VoiceControls(
             SettingRow(
                 stringResource(R.string.input_sensitivity),
                 when (draft.sensitivity) {
-                    "automatic" -> stringResource(R.string.sensitivity_automatic)
-                    "manual" -> stringResource(R.string.sensitivity_manual_value, draft.threshold)
-                    else -> stringResource(R.string.sensitivity_off)
+                    SensitivityMode.Automatic -> stringResource(R.string.sensitivity_automatic)
+                    SensitivityMode.Manual ->
+                        stringResource(R.string.sensitivity_manual_value, draft.threshold)
+                    SensitivityMode.Off -> stringResource(R.string.sensitivity_off)
                 },
                 enabled = enabled,
                 onClick = { sensitivitySheet = true },
             )
-            if (draft.sensitivity == "manual")
+            if (draft.sensitivity == SensitivityMode.Manual)
                 Column(Modifier.padding(horizontal = 20.dp)) {
                     val level = inputLevel?.let { rememberLevel(it) }
                     val colors = quietSliderColors()
                     Slider(
                         value = draft.threshold.toFloat(),
                         onValueChange = { value ->
-                            dirty = dirty + 8
+                            dirty = dirty + VoiceField.Threshold
                             sliderPending = true
                             draft = draft.copy(threshold = value.roundToInt())
                         },
@@ -213,7 +240,7 @@ internal fun VoiceControls(
                         track = { state ->
                             if (level == null)
                                 SliderDefaults.Track(state, colors = colors, enabled = enabled)
-                            else LevelTrack(level, state.value, enabled)
+                            else LevelTrack({ level.value }, state.value, enabled)
                         },
                         modifier = Modifier.semantics { contentDescription = thresholdLabel },
                     )
@@ -253,7 +280,7 @@ internal fun VoiceControls(
                     Slider(
                         value = draft.eq[index].toFloat(),
                         onValueChange = { value ->
-                            dirty = dirty + (index + 3)
+                            dirty = dirty + VoiceField.eq[index]
                             sliderPending = true
                             draft =
                                 draft.copy(
@@ -301,17 +328,17 @@ internal fun VoiceControls(
         ) {
             listOf(
                     Triple(
-                        "off",
+                        SensitivityMode.Off,
                         stringResource(R.string.sensitivity_off),
                         stringResource(R.string.sensitivity_off_description),
                     ),
                     Triple(
-                        "automatic",
+                        SensitivityMode.Automatic,
                         stringResource(R.string.sensitivity_automatic),
                         stringResource(R.string.sensitivity_automatic_description),
                     ),
                     Triple(
-                        "manual",
+                        SensitivityMode.Manual,
                         stringResource(R.string.sensitivity_manual),
                         stringResource(R.string.sensitivity_manual_description),
                     ),
@@ -354,7 +381,7 @@ private fun rememberLevel(read: () -> Float?): State<Float> {
 
 /** The level on the threshold's scale, lit while it reaches the threshold. */
 @Composable
-private fun LevelTrack(level: State<Float>, threshold: Float, enabled: Boolean) {
+private fun LevelTrack(level: () -> Float, threshold: Float, enabled: Boolean) {
     val colors = MaterialTheme.colorScheme
     val idle = colors.surfaceContainerHighest
     val open = colors.primary
@@ -366,7 +393,7 @@ private fun LevelTrack(level: State<Float>, threshold: Float, enabled: Boolean) 
             .alpha(if (enabled) 1f else 0.38f)
     ) {
         drawRect(idle)
-        val db = level.value
+        val db = level()
         val fraction = ((db - THRESHOLD_LOW) / (THRESHOLD_HIGH - THRESHOLD_LOW)).coerceIn(0f, 1f)
         drawRect(
             if (db >= threshold) open else closed,
