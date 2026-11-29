@@ -16,6 +16,8 @@ use litz_core::protocol::{Endpoint, MAX_ENDPOINTS, Route};
 use litz_core::wake::Wake;
 
 use super::Result;
+use super::output::{Bound, Held};
+use crate::audio::hold::{Hold, Muting, OutputMute};
 use crate::audio::{CAPACITY, Captured};
 use crate::server::CaptureRoute;
 
@@ -29,6 +31,7 @@ fn ours(name: &str) -> bool {
 struct Sink {
     name: String,
     label: String,
+    node: u32,
 }
 
 enum Target {
@@ -36,21 +39,28 @@ enum Target {
     Sink(u32),
 }
 
-/// The capture the graph reports to: its output as it moves, and a fault
-/// when the sink it is pinned to goes away.
+/// The capture the graph reports to: its output as it moves, that output's
+/// mute, and a fault when the sink it is pinned to goes away.
 struct Watched {
     target: Target,
     fault: Arc<AtomicBool>,
     wake: Wake,
     resolved: watch::Sender<Option<String>>,
+    output: watch::Sender<Option<OutputMute>>,
+    /// The resolved sink, bound to read its mute.
+    bound: Option<Bound>,
 }
 
 struct State {
+    registry: pw::registry::RegistryRc,
+    /// This state, for the callbacks of the sinks it binds.
+    me: Weak<RefCell<State>>,
     sinks: BTreeMap<u32, Sink>,
     default: Option<String>,
     metadata: Option<(pw::metadata::MetadataListener, pw::metadata::Metadata)>,
     changed: watch::Sender<()>,
     watched: Option<Watched>,
+    held: Option<Held>,
 }
 
 impl State {
@@ -61,7 +71,26 @@ impl State {
             .filter(|name| self.sinks.values().any(|sink| &sink.name == name))
     }
 
-    fn publish(&self) {
+    fn node(&self, name: &str) -> Option<u32> {
+        self.sinks
+            .values()
+            .find(|sink| sink.name == name && !ours(name))
+            .map(|sink| sink.node)
+    }
+
+    fn bind(&self, node: u32) -> Option<Bound> {
+        let me = self.me.clone();
+        let changed = move || {
+            if let Some(state) = me.upgrade() {
+                state.borrow_mut().refresh();
+            }
+        };
+        Bound::new(&self.registry, node, changed)
+            .inspect_err(|error| crate::log::warning!("cannot watch the output: {error}"))
+            .ok()
+    }
+
+    fn publish(&mut self) {
         if let Some(Watched {
             target: Target::Follow,
             resolved,
@@ -75,6 +104,73 @@ impl State {
                 changed
             });
         }
+        self.watch_resolved();
+    }
+
+    /// Keeps the watched capture's sink bound as it moves.
+    fn watch_resolved(&mut self) {
+        let Some(watched) = &self.watched else {
+            return;
+        };
+        let node = watched
+            .resolved
+            .borrow()
+            .as_deref()
+            .and_then(|name| self.node(name));
+        if watched.bound.as_ref().map(|bound| bound.node) != node {
+            let bound = node.and_then(|node| self.bind(node));
+            if let Some(watched) = &mut self.watched {
+                watched.bound = bound;
+            }
+        }
+        self.refresh();
+    }
+
+    fn set_hold(&mut self, hold: Option<Hold>) {
+        match (self.held.take(), hold) {
+            (Some(mut held), Some(hold)) if held.hold.output == hold.output => {
+                held.hold = hold;
+                self.held = Some(held);
+            }
+            (previous, hold) => {
+                if let Some(previous) = previous {
+                    previous.release();
+                }
+                self.held = hold.and_then(|hold| {
+                    let bound = self.bind(self.node(&hold.output)?)?;
+                    Some(Held::new(hold, bound))
+                });
+            }
+        }
+        self.refresh();
+    }
+
+    /// Applies the hold to what its sink last reported, and reports the
+    /// watched sink's mute.
+    fn refresh(&mut self) {
+        if let Some(held) = &mut self.held {
+            held.apply();
+        }
+        let Some(watched) = &self.watched else {
+            return;
+        };
+        let resolved = watched.resolved.borrow().clone();
+        let state = match (&self.held, resolved) {
+            (Some(held), Some(name)) if held.hold.output == name => held.mute(),
+            _ => watched
+                .bound
+                .as_ref()
+                .and_then(|bound| bound.controls().muted)
+                .map(|muted| OutputMute {
+                    muted,
+                    muting: Muting::Released,
+                }),
+        };
+        watched.output.send_if_modified(|current| {
+            let changed = *current != state;
+            *current = state;
+            changed
+        });
     }
 
     fn add(&mut self, id: u32, props: &spa::utils::dict::DictRef) {
@@ -90,6 +186,7 @@ impl State {
             Sink {
                 name: name.to_owned(),
                 label: label.to_owned(),
+                node: id,
             },
         );
         if !ours(name) {
@@ -99,6 +196,13 @@ impl State {
     }
 
     fn remove(&mut self, id: u32) {
+        if self
+            .held
+            .as_ref()
+            .is_some_and(|held| held.bound().node == id)
+        {
+            self.held = None;
+        }
         if let Some(sink) = self.sinks.remove(&id) {
             if !ours(&sink.name) {
                 self.changed.send_replace(());
@@ -125,13 +229,18 @@ pub struct Graph {
 impl Graph {
     pub fn new(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) -> Result<Self> {
         let registry = core.get_registry_rc()?;
-        let state = Rc::new(RefCell::new(State {
-            sinks: BTreeMap::new(),
-            default: None,
-            metadata: None,
-            changed: watch::channel(()).0,
-            watched: None,
-        }));
+        let state = Rc::new_cyclic(|me| {
+            RefCell::new(State {
+                registry: registry.clone(),
+                me: me.clone(),
+                sinks: BTreeMap::new(),
+                default: None,
+                metadata: None,
+                changed: watch::channel(()).0,
+                watched: None,
+                held: None,
+            })
+        });
         let added = Rc::downgrade(&state);
         let removed = Rc::downgrade(&state);
         let binder = core.clone();
@@ -175,6 +284,44 @@ impl Graph {
     /// Marked changed whenever an output appears or goes away.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.state.borrow().changed.subscribe()
+    }
+
+    pub fn hold(&self, hold: Option<Hold>) {
+        self.state.borrow_mut().set_hold(hold);
+    }
+
+    /// Undoes the hold before litzd leaves the graph.
+    pub fn release(&self, core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) {
+        self.state.borrow_mut().set_hold(None);
+        if let Err(error) = roundtrip(core, mainloop) {
+            crate::log::warning!("could not restore the listened output: {error}");
+        }
+    }
+
+    /// Unmutes `name` if it is still muted: an earlier litzd held it muted
+    /// and ended before it could undo that.
+    pub fn restore_mute(
+        &self,
+        name: &str,
+        core: &pw::core::CoreRc,
+        mainloop: &pw::main_loop::MainLoopRc,
+    ) -> Result<()> {
+        let bound = {
+            let state = self.state.borrow();
+            let node = state.node(name).ok_or("the muted output is gone")?;
+            Bound::new(&state.registry, node, || {})?
+        };
+        // Syncs in turn bind the node, bring its info and params, bind its
+        // card and bring the card's route.
+        for _ in 0..3 {
+            roundtrip(core, mainloop)?;
+        }
+        if bound.controls().muted == Some(true) && bound.controls().settable() {
+            bound.set_mute(false)?;
+            roundtrip(core, mainloop)?;
+            crate::log::info!("unmuted {name}, which an earlier litzd left muted");
+        }
+        Ok(())
     }
 
     /// What a capture of `route` follows, and the output it starts on.
@@ -298,12 +445,19 @@ pub fn open(
     let pod = spa::pod::Pod::from_bytes(&format).ok_or("format pod")?;
     stream.connect(spa::utils::Direction::Input, None, flags, &mut [pod])?;
     let (resolved, output) = watch::channel(output);
-    graph.state.borrow_mut().watched = Some(Watched {
-        target,
-        fault: fault.clone(),
-        wake,
-        resolved,
-    });
+    let (state, mute) = watch::channel(None);
+    {
+        let mut graph = graph.state.borrow_mut();
+        graph.watched = Some(Watched {
+            target,
+            fault: fault.clone(),
+            wake,
+            resolved,
+            output: state,
+            bound: None,
+        });
+        graph.watch_resolved();
+    }
     let capture = Capture {
         _listener: listener,
         stream,
@@ -312,6 +466,7 @@ pub fn open(
         samples,
         fault,
         resolved: output,
+        output: mute,
     };
     Ok((capture, route))
 }

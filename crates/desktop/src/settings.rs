@@ -11,6 +11,8 @@ pub struct Settings {
     pub label: Option<String>,
     #[serde(default)]
     pub voice: litz_core::protocol::VoiceSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_output: Option<String>,
 }
 impl Settings {
     /// The saved label names only the saved route.
@@ -34,6 +36,14 @@ fn read(path: &Path) -> Result<Settings, Box<dyn std::error::Error>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(e) => Err(e.into()),
     }
+}
+/// Clears the saved held output once nothing holds it muted any more.
+pub fn forget_held_output() -> Result<(), Box<dyn std::error::Error>> {
+    let mut settings = load()?;
+    if settings.held_output.take().is_some() {
+        save(&settings)?;
+    }
+    Ok(())
 }
 pub fn save(settings: &Settings) -> Result<(), Box<dyn std::error::Error>> {
     write(
@@ -66,9 +76,11 @@ mod tests {
                 name: Some("alsa_output.physical".into()),
             }),
             label: Some("Speakers".into()),
+            held_output: Some("alsa_output.physical".into()),
         };
         write(&path, &settings).unwrap();
         let restored: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored.held_output, settings.held_output);
         assert_eq!(restored.revision, 7);
         assert_eq!(restored.route, settings.route);
         assert_eq!(restored.label, settings.label);

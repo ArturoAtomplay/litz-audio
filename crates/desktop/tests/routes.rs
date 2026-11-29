@@ -466,12 +466,16 @@ async fn connect(
     (connection, control)
 }
 
-/// Writes 0.25 to both channels of a stereo player until it closes.
+/// Writes a 400 Hz tone at a quarter of full scale to both channels of a
+/// stereo player until it closes; Opus would remove a constant level.
 fn play_tone(player: &mut Child) {
     let mut tone = player.stdin.take().unwrap();
     std::thread::spawn(move || {
         let frame: Vec<u8> = (0..480)
-            .flat_map(|_| [0.25f32.to_ne_bytes(), 0.25f32.to_ne_bytes()].concat())
+            .flat_map(|i| {
+                let sample = 0.25 * (std::f32::consts::TAU * 400.0 * i as f32 / 48_000.0).sin();
+                [sample.to_ne_bytes(), sample.to_ne_bytes()].concat()
+            })
             .collect();
         while tone.write_all(&frame).is_ok() {}
     });
@@ -843,6 +847,219 @@ async fn the_default_output_is_followed_without_reopening_the_capture() {
         "agent exited while following the default output"
     );
     connection.close(0u8.into(), b"test complete");
+}
+
+const HOLD: &str = r#"
+context.properties = { core.daemon = true core.name = pipewire-0 }
+context.spa-libs = { support.* = support/libspa-support audio.convert.* = audioconvert/libspa-audioconvert }
+context.modules = [
+ { name = libpipewire-module-protocol-native }
+ { name = libpipewire-module-metadata }
+ { name = libpipewire-module-spa-node-factory }
+ { name = libpipewire-module-client-node }
+ { name = libpipewire-module-client-device }
+ { name = libpipewire-module-access args = { access.force = unrestricted } }
+ { name = libpipewire-module-adapter }
+ { name = libpipewire-module-link-factory }
+ { name = libpipewire-module-session-manager }
+]
+context.objects = [
+ { factory = adapter args = { factory.name = support.null-audio-sink node.name = test.a media.class = Audio/Sink audio.position = [ FL FR ] priority.session = 1000 monitor.channel-volumes = true } }
+]
+"#;
+
+/// The sink's mute and whether its volume reaches its monitor, from pw-dump.
+fn sink_controls(directory: &std::path::Path, name: &str) -> (bool, bool) {
+    let dump: serde_json::Value = serde_json::from_str(&run(directory, "pw-dump", &[])).unwrap();
+    let props = dump
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|object| object["info"]["props"]["node.name"] == name)
+        .map(|node| &node["info"]["params"]["Props"][0])
+        .unwrap_or_else(|| panic!("{name} is not in the graph"));
+    let params = props["params"].as_array().unwrap();
+    let monitor = params
+        .chunks(2)
+        .find(|pair| pair[0] == "monitor.channel-volumes")
+        .map(|pair| pair[1].as_bool().unwrap())
+        .unwrap();
+    (props["mute"].as_bool().unwrap(), monitor)
+}
+
+async fn until_controls(directory: &std::path::Path, wanted: (bool, bool), why: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while sink_controls(directory, "test.a") != wanted {
+        assert!(
+            Instant::now() < deadline,
+            "{why}: {:?}",
+            sink_controls(directory, "test.a")
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Asks for the routes until the listened output reports `wanted`.
+async fn until_output(
+    control: &mut Control,
+    id: &mut u32,
+    wanted: Option<litz_core::protocol::OutputState>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        *id += 1;
+        let output = routes(control, *id).await.output;
+        if output == wanted {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the output stayed {output:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The level of what the phone hears over `window`.
+async fn loudness(connection: &quinn::Connection, config: Config, window: Duration) -> f32 {
+    use litz_core::media::receiver::{CHUNK, Receiver};
+    let mut receiver = Receiver::try_new(config).unwrap();
+    let origin = Instant::now();
+    let mut chunk = [0.0; CHUNK * 2];
+    let (mut energy, mut samples) = (0.0, 0);
+    while origin.elapsed() < window {
+        let packet = connection.read_datagram().await.unwrap();
+        let now = origin.elapsed().as_secs_f64();
+        receiver.push(&packet, now).unwrap();
+        for _ in 0..litz_core::protocol::FRAME / CHUNK {
+            receiver.render(now, &mut chunk).unwrap();
+            if origin.elapsed() > window / 2 {
+                energy += chunk.iter().map(|sample| sample * sample).sum::<f32>();
+                samples += chunk.len();
+            }
+        }
+    }
+    (energy / samples.max(1) as f32).sqrt()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires pipewire and wireplumber executables; run in nix develop"]
+async fn muting_the_computer_while_listening_keeps_the_audio_and_is_undone() {
+    use litz_core::protocol::OutputState;
+    let session = Sound::PipeWire {
+        config: HOLD,
+        wireplumber: true,
+    };
+    let agent = start("hold", session).await;
+    let directory = agent.directory.clone();
+    let (connection, mut control) = owner(&agent).await;
+    let desktop = routes(&mut control, 3).await;
+    assert_eq!(
+        desktop.output, None,
+        "the mute is reported only while listening"
+    );
+    let mut player = tool(&directory, "pw-cat")
+        .args(["-p", "--raw", "--format", "f32"])
+        .args(["-P", "{ node.linger = true }", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    play_tone(&mut player);
+    let mut fixture = agent.fixture;
+    fixture.children.push(player);
+    let state = |muted, held| Some(OutputState { muted, held });
+    let mut id = 10;
+
+    let first = playback(1);
+    status(&mut control, 4, Message::Start(first)).await;
+    until_output(&mut control, &mut id, state(false, false)).await;
+    assert_eq!(
+        sink_controls(&directory, "test.a"),
+        (false, true),
+        "untouched"
+    );
+    let level = loudness(&connection, first, Duration::from_millis(600)).await;
+    assert!(level > 0.1, "listening is silent: {level}");
+    status(&mut control, 5, Message::MuteOutput { muted: true }).await;
+    until_output(&mut control, &mut id, state(true, true)).await;
+    until_controls(&directory, (true, false), "muting").await;
+    let level = loudness(&connection, first, Duration::from_millis(600)).await;
+    assert!(
+        level > 0.1,
+        "muting the computer silenced listening: {level}"
+    );
+    status(
+        &mut control,
+        6,
+        Message::Stop {
+            stream: Stream::Playback,
+        },
+    )
+    .await;
+    until_controls(&directory, (false, true), "stopping").await;
+
+    let second = playback(2);
+    status(&mut control, 7, Message::Start(second)).await;
+    status(&mut control, 8, Message::MuteOutput { muted: true }).await;
+    until_output(&mut control, &mut id, state(true, true)).await;
+    let node = |mute: bool| format!("{{ mute: {mute} }}");
+    run(
+        &directory,
+        "pw-cli",
+        &["set-param", "test.a", "Props", &node(false)],
+    );
+    until_output(&mut control, &mut id, state(false, false)).await;
+    run(
+        &directory,
+        "pw-cli",
+        &["set-param", "test.a", "Props", &node(true)],
+    );
+    until_output(&mut control, &mut id, state(true, false)).await;
+    status(
+        &mut control,
+        9,
+        Message::Stop {
+            stream: Stream::Playback,
+        },
+    )
+    .await;
+    until_controls(&directory, (true, true), "a mute the person set").await;
+    run(
+        &directory,
+        "pw-cli",
+        &["set-param", "test.a", "Props", &node(false)],
+    );
+
+    let third = playback(3);
+    status(&mut control, 20, Message::Start(third)).await;
+    status(&mut control, 21, Message::MuteOutput { muted: true }).await;
+    until_controls(&directory, (true, false), "muting again").await;
+    connection.close(0u8.into(), b"gone");
+    until_controls(&directory, (false, true), "the phone leaving").await;
+
+    let (connection, mut control) = connect(&agent.endpoint, agent.address).await;
+    status(&mut control, 1, Message::GetState {}).await;
+    assert!(ownership(&mut control, 2, acquire(None)).await.2);
+    status(&mut control, 3, Message::Start(playback(4))).await;
+    status(&mut control, 4, Message::MuteOutput { muted: true }).await;
+    until_controls(&directory, (true, false), "muting before litzd stops").await;
+    let daemon = &mut fixture.children[agent.daemon];
+    let pid = daemon.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while daemon.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "litzd did not stop");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        sink_controls(&directory, "test.a"),
+        (false, true),
+        "litzd stopping"
+    );
+    drop(connection);
 }
 
 /// litzd left these behind when it was killed; it must replace them.

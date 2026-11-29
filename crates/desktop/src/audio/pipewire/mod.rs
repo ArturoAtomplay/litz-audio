@@ -1,4 +1,5 @@
 mod capture;
+mod output;
 
 use super::mic::{Backoff, Control, render};
 use crate::log::{debug, error, warning};
@@ -78,6 +79,12 @@ fn serve(
     let core = context.connect_rc(None)?;
     let _core_listener = watch_core(&core, mainloop);
     let graph = Rc::new(capture::Graph::new(&core, mainloop)?);
+    if let Some(name) = &saved.held_output {
+        if let Err(error) = graph.restore_mute(name, &core, mainloop) {
+            warning!("could not unmute {name}: {error}");
+        }
+        crate::settings::forget_held_output()?;
+    }
     let wake = Wake::try_new()?;
     let (capture, opened) = capture::open(&core, &graph, &route, wake.clone())
         .inspect_err(|error| warning!("capture route unavailable: {error}"))
@@ -103,6 +110,7 @@ fn serve(
         outputs: graph.changes(),
         revision: saved.revision,
         voice: saved.voice,
+        held_output: None,
         commands: crate::audio::CommandSender::PipeWire(commands),
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
     };
@@ -134,7 +142,10 @@ fn serve(
     mainloop.run();
     drop(microphone);
     control.report();
-    network.map_or(Ok(()), crate::server::Network::finish)
+    let finished = network.map_or(Ok(()), crate::server::Network::finish);
+    graph.release(&core, mainloop);
+    crate::settings::forget_held_output()?;
+    finished
 }
 
 fn watch_core(core: &pw::core::CoreRc, mainloop: &pw::main_loop::MainLoopRc) -> pw::core::Listener {
@@ -216,6 +227,10 @@ fn answer(
                     opened
                 });
             let _ = reply.send(opened);
+        }
+        CaptureOperation::Hold(hold, reply) => {
+            graph.hold(hold);
+            let _ = reply.send(());
         }
     }
 }

@@ -1,3 +1,4 @@
+pub mod hold;
 #[cfg(target_os = "linux")]
 mod mic;
 #[cfg(target_os = "linux")]

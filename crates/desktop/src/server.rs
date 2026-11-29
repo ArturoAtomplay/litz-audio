@@ -1,4 +1,5 @@
 use crate::approval::Answer;
+use crate::audio::hold::Hold;
 use crate::identity::Identity;
 use crate::log::{debug, error, info, warning};
 use crate::pairing::{Hub, phone_id};
@@ -44,12 +45,17 @@ pub enum CaptureOperation {
     Active(bool, oneshot::Sender<bool>),
     Inventory(oneshot::Sender<std::result::Result<Vec<Endpoint>, String>>),
     Route(Route, oneshot::Sender<Option<CaptureRoute>>),
+    /// Replaces what listening changes on its output; `None` undoes it all.
+    Hold(Option<Hold>, oneshot::Sender<()>),
 }
 pub type Resolved = tokio::sync::watch::Receiver<Option<String>>;
 pub struct CaptureRoute {
     pub samples: rtrb::Consumer<crate::audio::Captured>,
     pub fault: Arc<AtomicBool>,
     pub resolved: Resolved,
+    /// The mute of the output the capture is on, while muting it keeps the
+    /// capture going.
+    pub output: tokio::sync::watch::Receiver<Option<crate::audio::hold::OutputMute>>,
 }
 pub type CaptureCommand = (CaptureOperation, tokio::sync::OwnedSemaphorePermit);
 pub struct Ports {
@@ -67,10 +73,24 @@ pub struct Ports {
     pub outputs: tokio::sync::watch::Receiver<()>,
     pub revision: u64,
     pub voice: VoiceSettings,
+    /// The output Litz muted while listening, saved so a later litzd can
+    /// unmute it if this one dies first.
+    pub held_output: Option<String>,
     pub commands: crate::audio::CommandSender,
     pub command_slots: Arc<tokio::sync::Semaphore>,
 }
 impl Ports {
+    /// The settings as they stand, for a save that changes some of them.
+    pub fn settings(&self) -> crate::settings::Settings {
+        crate::settings::Settings {
+            revision: self.revision,
+            route: Some(self.route.clone()),
+            label: self.label.clone(),
+            voice: self.voice,
+            held_output: self.held_output.clone(),
+        }
+    }
+
     pub fn output(&self) -> Option<String> {
         self.capture
             .as_ref()
@@ -632,6 +652,14 @@ pub fn routes(ports: &Ports, mut endpoints: Vec<Endpoint>) -> DesktopRoutes {
     }
 }
 
+pub fn hold(ports: &Ports, hold: Option<Hold>) -> Pending<()> {
+    command(
+        ports,
+        move |tx| CaptureOperation::Hold(hold, tx),
+        Duration::from_secs(2),
+    )
+}
+
 /// `None` when the audio thread could not open `route`.
 pub fn open_capture(ports: &Ports, route: Route) -> Pending<Option<CaptureRoute>> {
     command(
@@ -668,6 +696,7 @@ mod tests {
             outputs: Box::leak(Box::new(tokio::sync::watch::channel(()).0)).subscribe(),
             revision: 0,
             voice: VoiceSettings::default(),
+            held_output: None,
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         })

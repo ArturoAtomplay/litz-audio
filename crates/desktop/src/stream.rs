@@ -1,9 +1,10 @@
+use crate::audio::hold::{Hold, Muting, OutputMute};
 use crate::audio::voice::Worker;
 use crate::log::{info, warning};
 use crate::pairing::Hub;
 use crate::server::{
-    CaptureRoute, Pending, Ports, capture_active, desktop_routes, find_endpoint, install_capture,
-    inventory, listed, open_capture, remember_label, routes,
+    CaptureRoute, Pending, Ports, capture_active, desktop_routes, find_endpoint, hold,
+    install_capture, inventory, listed, open_capture, remember_label, routes,
 };
 use litz_core::{
     media::{
@@ -13,8 +14,8 @@ use litz_core::{
     optional,
     pcm::PcmProducer,
     protocol::{
-        Code, Config, DesktopRoutes, Endpoint, FRAME, MAX_DATAGRAM, Message, Record, Route, Stream,
-        VoiceRuntime, VoiceSettings,
+        Code, Config, DesktopRoutes, Endpoint, FRAME, MAX_DATAGRAM, Message, OutputState, Record,
+        Route, Stream, VoiceRuntime, VoiceSettings,
     },
     session::Session,
     transport::{self, Control, MediaSender, Result},
@@ -91,12 +92,15 @@ enum RouteWork {
         start: Option<(u32, Config)>,
         task: Pending<Option<CaptureRoute>>,
     },
+    /// Saves which output Litz holds muted.
+    SaveHeld { task: Pending<()> },
 }
 
 enum RouteDone {
     Inventory(Result<Vec<Endpoint>>),
     Apply(Result<Applied>),
     Reopen(Result<Option<CaptureRoute>>),
+    Saved(Result<()>),
 }
 
 async fn route_done(work: &mut RouteWork) -> RouteDone {
@@ -104,7 +108,36 @@ async fn route_done(work: &mut RouteWork) -> RouteDone {
         RouteWork::Inventory { task, .. } => RouteDone::Inventory(task.await),
         RouteWork::Apply { task, .. } => RouteDone::Apply(task.await),
         RouteWork::Reopen { task, .. } => RouteDone::Reopen(task.await),
+        RouteWork::SaveHeld { task } => RouteDone::Saved(task.await),
     }
+}
+
+enum CaptureChange {
+    /// The capture follows another output.
+    Moved,
+    /// The listened output's mute changed.
+    Output,
+    /// The audio thread dropped the capture.
+    Closed,
+}
+
+async fn capture_changed(capture: &mut CaptureRoute) -> CaptureChange {
+    let changed = tokio::select! {
+        biased;
+        moved = capture.resolved.changed() => moved.map(|()| CaptureChange::Moved),
+        state = capture.output.changed() => state.map(|()| CaptureChange::Output),
+    };
+    changed.unwrap_or(CaptureChange::Closed)
+}
+
+fn save(settings: crate::settings::Settings) -> Pending<()> {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || {
+            crate::settings::save(&settings).map_err(|e| e.to_string())
+        })
+        .await??;
+        Ok(())
+    })
 }
 
 fn label(route: &Route, endpoints: &[Endpoint]) -> Option<String> {
@@ -138,6 +171,10 @@ struct Streaming<'a> {
     route_work: Option<RouteWork>,
     /// The capture failed while listening and is reopened once route work settles.
     lost: bool,
+    /// The phone asked to mute the computer while it listens.
+    mute_output: bool,
+    /// What the audio thread was last told to change on the listened output.
+    hold: Option<Hold>,
     advertised: DesktopRoutes,
     packet: [u8; MAX_DATAGRAM],
     sender: MediaSender,
@@ -153,6 +190,7 @@ pub async fn run(
     let advertised = desktop_routes(ports).await;
     let mut stream = Streaming::new(c, control, ports, hub, advertised);
     let result = stream.serve().await;
+    stream.release_output().await;
     stream.ports.reset.store(true, Ordering::Release);
     let next = match stream.voice_change.take() {
         Some(VoiceChange::Committing { next, .. }) => next,
@@ -187,6 +225,8 @@ impl<'a> Streaming<'a> {
             voice_change: None,
             route_work: None,
             lost: false,
+            mute_output: false,
+            hold: None,
             advertised,
             packet: [0; MAX_DATAGRAM],
             sender: MediaSender::default(),
@@ -217,14 +257,12 @@ impl<'a> Streaming<'a> {
                     self.route_finished(done).await?;
                     self.recover_capture();
                 }
-                moved = optional(self.ports.capture.as_mut().map(|c| c.resolved.changed())),
-                    if self.route_work.is_none() => {
-                        if moved.is_ok() {
-                            self.list_outputs(0, false);
-                        } else {
-                            self.lose_capture();
-                        }
-                    }
+                changed = optional(self.ports.capture.as_mut().map(capture_changed)),
+                    if self.route_work.is_none() => match changed {
+                        CaptureChange::Moved => self.list_outputs(0, false),
+                        CaptureChange::Output => self.output_changed(),
+                        CaptureChange::Closed => self.lose_capture(),
+                    },
                 request = self.control.read(), if self.route_work.is_none() => {
                     if let Some(exit) = self.request(request?).await? {
                         return Ok(exit);
@@ -236,8 +274,92 @@ impl<'a> Streaming<'a> {
                     self.audio_ready().await?;
                 }
             }
-            self.publish_voice_runtime().await?;
+            self.update_hold().await;
+            self.save_held_output();
+            self.publish_runtime().await?;
         }
+    }
+
+    /// The listened output's mute, while listening.
+    fn output_mute(&self) -> Option<OutputMute> {
+        self.encoder.as_ref()?;
+        *self.ports.capture.as_ref()?.output.borrow()
+    }
+
+    fn output_state(&self) -> Option<OutputState> {
+        self.output_mute().map(OutputMute::state)
+    }
+
+    fn wanted_hold(&self) -> Option<Hold> {
+        self.encoder.as_ref()?;
+        if !self.mute_output {
+            return None;
+        }
+        Some(Hold {
+            output: self.ports.output()?,
+        })
+    }
+
+    /// Once the person unmutes the computer themselves, the phone's request
+    /// to mute it no longer stands.
+    fn output_changed(&mut self) {
+        if self.mute_output
+            && self
+                .output_mute()
+                .is_some_and(|mute| mute.muting == Muting::Overridden)
+        {
+            info!("the computer was unmuted on the computer");
+            self.mute_output = false;
+        }
+    }
+
+    /// Tells the audio thread what listening wants of its output. A failure
+    /// is not retried: the next change of what listening wants sends it again.
+    async fn update_hold(&mut self) {
+        let wanted = self.wanted_hold();
+        if self.route_work.is_some() || wanted == self.hold {
+            return;
+        }
+        if let Err(error) = hold(self.ports, wanted.clone()).await {
+            warning!("could not change the listened output: {error}");
+        }
+        self.hold = wanted;
+    }
+
+    /// Undoes the hold when the session ends. A save still running would
+    /// otherwise land after the one that forgets the held output.
+    async fn release_output(&mut self) {
+        if let Some(RouteWork::SaveHeld { task }) = self.route_work.take()
+            && let Err(error) = task.await
+        {
+            warning!("could not save the muted output: {error}");
+        }
+        if self.hold.take().is_some()
+            && let Err(error) = hold(self.ports, None).await
+        {
+            warning!("could not restore the listened output: {error}");
+        }
+        if self.ports.held_output.take().is_some()
+            && let Err(error) = save(self.ports.settings()).await
+        {
+            warning!("could not save settings: {error}");
+        }
+    }
+
+    /// Saves which output Litz holds muted, so a later litzd unmutes it.
+    fn save_held_output(&mut self) {
+        let held = self
+            .output_mute()
+            .filter(|mute| mute.muting == Muting::Held)
+            .and_then(|_| self.ports.output());
+        let saving_voice = matches!(self.voice_change, Some(VoiceChange::Committing { .. }));
+        if self.route_work.is_some() || saving_voice || held == self.ports.held_output {
+            return;
+        }
+        self.ports.held_output = held;
+        self.route_work = Some(RouteWork::SaveHeld {
+            task: save(self.ports.settings()),
+        });
     }
 
     fn status(&self) -> Message {
@@ -295,14 +417,16 @@ impl<'a> Streaming<'a> {
         self.reply(request_id, self.status()).await
     }
 
-    /// Only this loop changes the worker, so checking after each event
-    /// reports every change as it happens.
-    async fn publish_voice_runtime(&mut self) -> Result<()> {
+    /// Only this loop changes the worker and listening, so checking after
+    /// each event reports every change as it happens.
+    async fn publish_runtime(&mut self) -> Result<()> {
         let state = self.voice_runtime();
-        if self.advertised.voice_runtime == state {
+        let output = self.output_state();
+        if self.advertised.voice_runtime == state && self.advertised.output == output {
             return Ok(());
         }
         self.advertised.voice_runtime = state;
+        self.advertised.output = output;
         self.advertised.voice = self.ports.voice;
         self.advertised.revision = self.ports.revision;
         self.advertised.effective = Some(self.ports.route.clone());
@@ -367,9 +491,8 @@ impl<'a> Streaming<'a> {
         };
         let saved = crate::settings::Settings {
             revision: self.next_revision()?,
-            route: Some(self.ports.route.clone()),
-            label: self.ports.label.clone(),
             voice: settings,
+            ..self.ports.settings()
         };
         let task = tokio::task::spawn_blocking(move || {
             crate::settings::save(&saved).map_err(|e| e.to_string())
@@ -448,6 +571,7 @@ impl<'a> Streaming<'a> {
                 remember_label(self.ports, &endpoints);
                 self.advertised = routes(self.ports, endpoints);
                 self.advertised.voice_runtime = self.voice_runtime();
+                self.advertised.output = self.output_state();
                 self.reply(request_id, self.capabilities()).await?;
                 if back {
                     self.reopen(None);
@@ -481,6 +605,12 @@ impl<'a> Streaming<'a> {
                     self.reply(request_id, reply).await?;
                 }
                 self.list_outputs(0, false);
+                Ok(())
+            }
+            (Some(RouteWork::SaveHeld { .. }), RouteDone::Saved(saved)) => {
+                if let Err(error) = saved {
+                    warning!("could not save the muted output: {error}");
+                }
                 Ok(())
             }
             _ => Err("route work out of order".into()),
@@ -557,6 +687,7 @@ impl<'a> Streaming<'a> {
                 Some(message) => message,
                 None => return Ok(None),
             },
+            Message::MuteOutput { muted } => self.mute_output(muted),
             _ => Message::Error {
                 code: Code::Unsupported,
             },
@@ -687,6 +818,7 @@ impl<'a> Streaming<'a> {
                     warning!("capture deactivation failed: {error}");
                 }
                 self.encoder = None;
+                self.mute_output = false;
                 self.captured_frames = 0;
                 self.drain_capture();
             }
@@ -732,6 +864,18 @@ impl<'a> Streaming<'a> {
         None
     }
 
+    /// Accepted as soon as listening starts, before the output's mute is
+    /// known: the hold applies once it is. Unmuting undoes only Litz's mute.
+    fn mute_output(&mut self, muted: bool) -> Message {
+        if self.encoder.is_none() {
+            return Message::Error {
+                code: Code::RouteConflict,
+            };
+        }
+        self.mute_output = muted;
+        self.status()
+    }
+
     /// Returns `None` when the reply is sent later, after the route is open and saved.
     fn apply_settings(
         &mut self,
@@ -750,14 +894,10 @@ impl<'a> Streaming<'a> {
             return error(Code::RouteConflict);
         }
         let saved = crate::settings::Settings {
-            revision: self
-                .ports
-                .revision
-                .checked_add(1)
-                .ok_or("settings revision exhausted")?,
+            revision: self.next_revision()?,
             label: label(&route, &self.advertised.endpoints),
             route: Some(route.clone()),
-            voice: self.ports.voice,
+            ..self.ports.settings()
         };
         let open = open_capture(self.ports, route.clone());
         self.route_work = Some(RouteWork::Apply {
@@ -1017,6 +1157,7 @@ mod tests {
             outputs: Box::leak(Box::new(tokio::sync::watch::channel(()).0)).subscribe(),
             revision: 0,
             voice: VoiceSettings::default(),
+            held_output: None,
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         })
@@ -1026,10 +1167,13 @@ mod tests {
     fn capture(output: Option<&str>) -> CaptureRoute {
         let (sender, resolved) = tokio::sync::watch::channel(output.map(str::to_owned));
         Box::leak(Box::new(sender));
+        let (state, output) = tokio::sync::watch::channel(None);
+        Box::leak(Box::new(state));
         CaptureRoute {
             samples: rtrb::RingBuffer::new(1).1,
             fault: Arc::default(),
             resolved,
+            output,
         }
     }
 
@@ -1146,6 +1290,7 @@ mod tests {
             CaptureOperation::Active(_, reply) => drop(reply.send(true)),
             CaptureOperation::Inventory(reply) => drop(reply.send(Ok(Vec::new()))),
             CaptureOperation::Route(_, reply) => drop(reply.send(None)),
+            CaptureOperation::Hold(_, reply) => drop(reply.send(())),
         })
     }
 
@@ -1155,6 +1300,7 @@ mod tests {
             CaptureOperation::Active(_, reply) => drop(reply.send(true)),
             CaptureOperation::Inventory(reply) => drop(reply.send(Err("unavailable".into()))),
             CaptureOperation::Route(_, reply) => drop(reply.send(None)),
+            CaptureOperation::Hold(_, reply) => drop(reply.send(())),
         }))?;
         let (_client, mut control) = phone(ports).await?;
         control
@@ -1206,6 +1352,7 @@ mod tests {
                 *opened.lock().unwrap() = Some(route);
                 drop(reply.send(Some(capture(Some("headphones")))));
             }
+            CaptureOperation::Hold(_, reply) => drop(reply.send(())),
         }))?;
         ports.capture = Some(capture(Some("headphones")));
         ports.route = chosen.clone();
@@ -1247,6 +1394,7 @@ mod tests {
                 };
                 drop(reply.send(resolved.map(|resolved| capture(Some(&resolved)))));
             }
+            CaptureOperation::Hold(_, reply) => drop(reply.send(())),
         })
     }
 
@@ -1375,6 +1523,7 @@ mod tests {
                 drop(reply.send(Ok(Vec::new())));
             }
             CaptureOperation::Route(_, reply) => drop(reply.send(None)),
+            CaptureOperation::Hold(_, reply) => drop(reply.send(())),
         }))?;
         let headphones = capture(Some("headphones"));
         let fault = headphones.fault.clone();

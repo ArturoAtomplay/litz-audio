@@ -19,7 +19,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 mod capture;
-use capture::Capture;
+use capture::{Capture, Holding};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -424,6 +424,12 @@ fn serve_connected(
     saved: &crate::settings::Settings,
 ) -> Result<()> {
     server.remove_stale()?;
+    if let Some(name) = &saved.held_output {
+        if let Err(error) = capture::restore_mute(server, name) {
+            warning!("could not unmute {name}: {error}");
+        }
+        crate::settings::forget_held_output()?;
+    }
     let (producer, consumer) = pcm::channel();
     let control = Arc::new(Control::default());
     let wake = Wake::try_new()?;
@@ -454,6 +460,7 @@ fn serve_connected(
         outputs,
         revision: saved.revision,
         voice: saved.voice,
+        held_output: None,
         commands: super::CommandSender::Pulse(CommandSender {
             queue,
             wake: commands_wake,
@@ -461,15 +468,23 @@ fn serve_connected(
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
     };
     let network = crate::server::start(claim, ports, || stop(0))?;
+    let mut holding = Holding::default();
     let result = pump(
         server,
         &microphone,
         &mut capture,
+        &mut holding,
         &commands,
         &changed,
         &wake,
     );
     let finished = network.finish();
+    if server.healthy() {
+        if let Err(error) = holding.set(server, None) {
+            warning!("could not restore the listened output: {error}");
+        }
+        crate::settings::forget_held_output()?;
+    }
     if let Some(capture) = capture {
         capture.close();
     }
@@ -508,6 +523,7 @@ fn pump(
     server: &mut Server,
     microphone: &Microphone,
     capture: &mut Option<Capture>,
+    holding: &mut Holding,
     commands: &mpsc::Receiver<CaptureCommand>,
     changed: &Cell<bool>,
     wake: &Wake,
@@ -520,13 +536,16 @@ fn pump(
         if !microphone.alive() {
             return Err("PulseAudio closed the virtual microphone".into());
         }
-        if changed.replace(false)
-            && let Some(capture) = capture
-        {
+        let mut refresh = changed.replace(false);
+        if refresh && let Some(capture) = capture {
             capture.follow(server.default_sink()?);
         }
         while let Ok((operation, _permit)) = commands.try_recv() {
-            handle(server, capture, operation, wake)?;
+            handle(server, capture, holding, operation, wake)?;
+            refresh = true;
+        }
+        if refresh {
+            holding.refresh(server, capture.as_ref())?;
         }
     }
     Ok(())
@@ -535,6 +554,7 @@ fn pump(
 fn handle(
     server: &mut Server,
     capture: &mut Option<Capture>,
+    holding: &mut Holding,
     operation: CaptureOperation,
     wake: &Wake,
 ) -> Result<()> {
@@ -562,6 +582,10 @@ fn handle(
                 }
             };
             let _ = reply.send(opened);
+        }
+        CaptureOperation::Hold(hold, reply) => {
+            holding.set(server, hold)?;
+            let _ = reply.send(());
         }
     }
     if server.healthy() {

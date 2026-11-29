@@ -1,5 +1,7 @@
 mod capture;
+mod volume;
 
+use crate::audio::hold::OutputMute;
 use crate::log::{error, warning};
 use crate::server::{CaptureCommand, CaptureOperation, CaptureRoute, Demand, Ports};
 use capture::{Capture, Result};
@@ -14,6 +16,7 @@ use std::{
     },
     time::Instant,
 };
+use volume::Listened;
 use wasapi::{
     AudioClient, AudioRenderClient, DeviceEnumerator, DeviceEventCallbacks, Direction, Handle,
     Role, SampleType, StreamMode, WaveFormat,
@@ -155,6 +158,8 @@ pub enum DeviceWork {
     Reopen,
     /// An endpoint appeared, went away or was reconfigured.
     Changed,
+    /// The volume or mute of a watched endpoint changed.
+    Volume,
     Closed,
 }
 
@@ -199,6 +204,14 @@ enum Ready {
     Moved(Option<Opened<Box<Capture>>>),
 }
 
+/// What the device thread tells the network side as devices change.
+struct Reports {
+    mic_available: Arc<AtomicBool>,
+    /// Marked changed whenever an output appears or goes away.
+    outputs: tokio::sync::watch::Sender<()>,
+    mute: tokio::sync::watch::Sender<Option<OutputMute>>,
+}
+
 /// Enumerates and opens devices, which can take far longer than an audio
 /// period, so the audio thread never does. `route` and `capture` describe what
 /// the audio thread currently captures.
@@ -206,8 +219,7 @@ fn serve_devices(
     work: mpsc::Receiver<DeviceWork>,
     notify: mpsc::Sender<DeviceWork>,
     ready: Handoff,
-    mic_available: Arc<AtomicBool>,
-    outputs: tokio::sync::watch::Sender<()>,
+    reports: Reports,
     mut route: Route,
     mut capture: Option<String>,
 ) {
@@ -215,6 +227,12 @@ fn serve_devices(
         return;
     }
     let _com = Com;
+    let Reports {
+        mic_available,
+        outputs,
+        mute,
+    } = reports;
+    let mut listened = Listened::new(notify.clone(), mute);
     let mut callbacks = DeviceEventCallbacks::new();
     let default = notify.clone();
     callbacks.set_default_device_callback(move |direction, role, _| {
@@ -246,13 +264,23 @@ fn serve_devices(
         Ready::Moved(opened.map(Box::new).map(Opened))
     };
     loop {
+        listened.watch(capture.as_deref());
         let follow = matches!(route, Route::Mirror { name: None });
         let Ok(received) = work.recv() else {
-            return;
+            break;
         };
         let next = match received {
             DeviceWork::Command((CaptureOperation::Inventory(reply), _permit)) => {
                 let _ = reply.send(capture::outputs().map_err(|e| e.to_string()));
+                None
+            }
+            DeviceWork::Command((CaptureOperation::Hold(hold, reply), _permit)) => {
+                listened.hold(hold);
+                let _ = reply.send(());
+                None
+            }
+            DeviceWork::Volume => {
+                listened.refresh();
                 None
             }
             DeviceWork::Command((CaptureOperation::Active(active, reply), permit)) => {
@@ -281,7 +309,7 @@ fn serve_devices(
                     && let Ok(render) = Render::open()
                     && ready.send(Ready::Render(Opened(render))).is_err()
                 {
-                    return;
+                    break;
                 }
                 (follow
                     && capture::select(&route)
@@ -290,14 +318,15 @@ fn serve_devices(
                         != capture)
                     .then(|| reopen(&route, &mut capture))
             }
-            DeviceWork::Closed => return,
+            DeviceWork::Closed => break,
         };
         if let Some(next) = next
             && ready.send(next).is_err()
         {
-            return;
+            break;
         }
     }
+    listened.hold(None);
 }
 
 pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Result<()> {
@@ -312,6 +341,12 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(shutdown), 1);
     }
     let saved = crate::settings::load()?;
+    if let Some(id) = &saved.held_output {
+        if let Err(error) = volume::restore_mute(id) {
+            warning!("could not unmute the output an earlier litzd left muted: {error}");
+        }
+        crate::settings::forget_held_output()?;
+    }
     let route = route.unwrap_or(match &saved.route {
         Some(route @ Route::Mirror { .. }) => route.clone(),
         _ => Route::Mirror { name: None },
@@ -337,6 +372,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
     let (outputs_changed, outputs) = tokio::sync::watch::channel(());
     let (mut resolved, output) =
         tokio::sync::watch::channel(capture.as_ref().map(|c| c.id.clone()));
+    let (mute_state, mute) = tokio::sync::watch::channel(None);
     // While following the default, this loop reopens the device itself and
     // keeps feeding the same ring, so the capture exists even with no device.
     let opened = if follow || capture.is_some() {
@@ -344,6 +380,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
             samples,
             fault: fault.clone(),
             resolved: output,
+            output: mute.clone(),
         })
     } else {
         None
@@ -362,6 +399,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
             outputs,
             revision: saved.revision,
             voice: saved.voice,
+            held_output: None,
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         },
@@ -383,8 +421,11 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
                     work,
                     notify,
                     prepared,
-                    mic_available,
-                    outputs_changed,
+                    Reports {
+                        mic_available,
+                        outputs: outputs_changed,
+                        mute: mute_state,
+                    },
                     route,
                     capture,
                 )
@@ -418,6 +459,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
                             samples,
                             fault: fault.clone(),
                             resolved: output,
+                            output: mute.clone(),
                         }
                     });
                     let _ = reply.send(result);
@@ -509,7 +551,12 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
         unsafe { WaitForMultipleObjects(count as u32, events.as_ptr(), 0, INFINITE) };
     }
     STOP_SIGNAL.store(std::ptr::null_mut(), Ordering::Release);
-    network.finish()?;
+    let finished = network.finish();
+    // The device thread undoes the hold once the network's handle is gone.
+    drop(ready);
+    let _ = devices.join();
+    crate::settings::forget_held_output()?;
+    finished?;
     if !STOP.load(Ordering::Acquire) {
         return Err("the device thread stopped".into());
     }
@@ -544,8 +591,11 @@ mod tests {
                 work,
                 notify,
                 prepared,
-                Arc::new(AtomicBool::new(true)),
-                tokio::sync::watch::channel(()).0,
+                Reports {
+                    mic_available: Arc::new(AtomicBool::new(true)),
+                    outputs: tokio::sync::watch::channel(()).0,
+                    mute: tokio::sync::watch::channel(None).0,
+                },
                 initial,
                 None,
             )
