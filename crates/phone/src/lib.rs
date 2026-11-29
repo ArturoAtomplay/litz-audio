@@ -1,5 +1,6 @@
 //! The phone's side of Litz and the API its app calls. UniFFI generates the
 //! app's side of that API.
+mod adb;
 #[cfg(target_os = "android")]
 mod android;
 mod audio;

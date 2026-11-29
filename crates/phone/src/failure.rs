@@ -31,6 +31,12 @@ pub enum Failure {
     PairingDeclined,
     PairingFull,
     PromptUnavailable,
+    /// Wireless debugging did not answer at the address it advertised.
+    DebuggingUnreachable,
+    /// The pairing code was not the one wireless debugging showed.
+    DebuggingCodeRejected,
+    /// Wireless debugging no longer trusts this phone's key.
+    DebuggingNotPaired,
     Internal {
         detail: String,
     },

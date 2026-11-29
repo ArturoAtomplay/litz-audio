@@ -234,5 +234,8 @@
     <string name="failure_pairing_declined">La computadora rechazó la solicitud de vinculación.</string>
     <string name="failure_pairing_full">La computadora la rechazó: todos sus espacios de vinculación están ocupados.</string>
     <string name="failure_prompt_unavailable">La computadora no pudo mostrar el aviso de vinculación. Activa las notificaciones de Litz Audio en la computadora e inténtalo de nuevo.</string>
+    <string name="failure_debugging_unreachable">La depuración inalámbrica no respondió. Si estás vinculando, deja abierto «Vincular dispositivo con un código».</string>
+    <string name="failure_debugging_code_rejected">El código no coincide. Vuelve a abrir «Vincular dispositivo con un código» y escribe el nuevo.</string>
+    <string name="failure_debugging_not_paired">La depuración inalámbrica ya no reconoce a Litz. Vuelve a vincularlo.</string>
     <string name="failure_internal">Algo salió mal: %1$s</string>
 </resources>

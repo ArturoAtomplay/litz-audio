@@ -237,5 +237,8 @@
     <string name="failure_pairing_declined">The computer declined the pairing request.</string>
     <string name="failure_pairing_full">The computer declined: all its pairing slots are in use.</string>
     <string name="failure_prompt_unavailable">The computer could not show the pairing prompt. Turn on notifications for Litz Audio on the computer, then try again.</string>
+    <string name="failure_debugging_unreachable">Wireless debugging did not answer. If you are pairing, keep Pair device with pairing code open.</string>
+    <string name="failure_debugging_code_rejected">The code did not match. Open Pair device with pairing code again and type the new one.</string>
+    <string name="failure_debugging_not_paired">Wireless debugging no longer knows Litz. Pair it again.</string>
     <string name="failure_internal">Something went wrong: %1$s</string>
 </resources>

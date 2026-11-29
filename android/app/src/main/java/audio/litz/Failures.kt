@@ -39,6 +39,9 @@ internal fun failureText(failure: Failure, direction: Int? = null): UiText =
         is Failure.PairingDeclined -> UiText(R.string.failure_pairing_declined)
         is Failure.PairingFull -> UiText(R.string.failure_pairing_full)
         is Failure.PromptUnavailable -> UiText(R.string.failure_prompt_unavailable)
+        is Failure.DebuggingUnreachable -> UiText(R.string.failure_debugging_unreachable)
+        is Failure.DebuggingCodeRejected -> UiText(R.string.failure_debugging_code_rejected)
+        is Failure.DebuggingNotPaired -> UiText(R.string.failure_debugging_not_paired)
         is Failure.Internal -> UiText(R.string.failure_internal, listOf(failure.detail))
     }
 
