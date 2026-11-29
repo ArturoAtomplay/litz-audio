@@ -2,7 +2,7 @@
 # AUR package built from the GitHub release tarball. After bumping pkgver,
 # run `updpkgsums` and `makepkg --printsrcinfo > .SRCINFO`.
 pkgname=litz-audio-bin
-pkgver=0.4.0
+pkgver=0.6.0
 pkgrel=1
 pkgdesc='Use your Android phone as a microphone and listen to your computer'
 arch=('x86_64' 'aarch64')
@@ -13,8 +13,8 @@ provides=('litz-audio')
 conflicts=('litz-audio')
 source_x86_64=("https://github.com/ArturoAtomplay/litz-audio/releases/download/v$pkgver/litz-$pkgver-linux-x86_64.tar.gz")
 source_aarch64=("https://github.com/ArturoAtomplay/litz-audio/releases/download/v$pkgver/litz-$pkgver-linux-aarch64.tar.gz")
-sha256sums_x86_64=('132642ef4116bfa5458acf5a4a419839b0eefafa157622bb99ccad2cf7114e93')
-sha256sums_aarch64=('49780e98c521cb19a98955bd3114fa8ac6a648aece3344cc0ebbd3a2f3199ad0')
+sha256sums_x86_64=('06386881dcf1ab4709e3bcfa6ac4ab2674ee7dde32f4629502df47805dc10ab0')
+sha256sums_aarch64=('3ffd5a8e01890d2ecc0e706c8f93b8b23a72584c9a7bbda5049f9064dee9d185')
 
 package() {
   cd "litz-$pkgver-linux-$CARCH"
