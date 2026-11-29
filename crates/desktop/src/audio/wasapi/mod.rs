@@ -1,4 +1,5 @@
 mod capture;
+mod phone;
 mod volume;
 
 use crate::audio::hold::OutputMute;
@@ -7,6 +8,7 @@ use crate::server::{CaptureCommand, CaptureOperation, CaptureRoute, Demand, Port
 use capture::{Capture, Result};
 use litz_core::wake::Wake;
 use litz_core::{pcm, protocol::Route};
+use phone::Phone;
 use std::{
     ffi::c_void,
     sync::{
@@ -202,6 +204,10 @@ enum Ready {
     ),
     Render(Opened<Render>),
     Moved(Option<Opened<Box<Capture>>>),
+    /// Starts playing the phone, or with `None` stops.
+    Phone(Option<Opened<Box<Phone>>>),
+    /// The phone plays on a new default output.
+    PhoneOutput(Opened<phone::Output>),
 }
 
 /// What the device thread tells the network side as devices change.
@@ -233,6 +239,7 @@ fn serve_devices(
         mute,
     } = reports;
     let mut listened = Listened::new(notify.clone(), mute);
+    let mut phone_route = None;
     let mut callbacks = DeviceEventCallbacks::new();
     let default = notify.clone();
     callbacks.set_default_device_callback(move |direction, role, _| {
@@ -283,6 +290,28 @@ fn serve_devices(
                 listened.refresh();
                 None
             }
+            DeviceWork::Command((CaptureOperation::Phone(None, reply), _permit)) => {
+                phone_route = None;
+                let _ = reply.send(None);
+                Some(Ready::Phone(None))
+            }
+            DeviceWork::Command((CaptureOperation::Phone(Some(request), reply), _permit)) => {
+                let opened = phone::Output::open(&request)
+                    .inspect_err(|error| warning!("cannot play the phone: {error}"))
+                    .ok()
+                    .map(Phone::new);
+                match opened {
+                    Some((phone, port)) => {
+                        phone_route = Some(request);
+                        let _ = reply.send(Some(port));
+                        Some(Ready::Phone(Some(Opened(Box::new(phone)))))
+                    }
+                    None => {
+                        let _ = reply.send(None);
+                        None
+                    }
+                }
+            }
             DeviceWork::Command((CaptureOperation::Active(active, reply), permit)) => {
                 Some(Ready::Active(active, reply, permit))
             }
@@ -301,8 +330,15 @@ fn serve_devices(
                     permit,
                 ))
             }
-            DeviceWork::Reopen if follow => Some(reopen(&route, &mut capture)),
-            DeviceWork::Reopen => None,
+            DeviceWork::Reopen => {
+                if let Some(request @ Route::Mirror { name: None }) = &phone_route
+                    && let Ok(output) = phone::Output::open(request)
+                    && ready.send(Ready::PhoneOutput(Opened(output))).is_err()
+                {
+                    break;
+                }
+                follow.then(|| reopen(&route, &mut capture))
+            }
             DeviceWork::Changed => {
                 outputs.send_replace(());
                 if !mic_available.load(Ordering::Acquire)
@@ -363,6 +399,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
     let mut fault = Arc::new(AtomicBool::new(false));
     let mut follow = matches!(route, Route::Mirror { name: None });
     let mut listening = false;
+    let mut phone: Option<Phone> = None;
     let (mic, mut consumer) = pcm::channel();
     let (mut captured, samples) = rtrb::RingBuffer::new(crate::audio::CAPACITY);
     let (mut demand, requests) = rtrb::RingBuffer::new(8);
@@ -479,7 +516,16 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
                     }
                     resolved.send_replace(capture.as_ref().map(|c| c.id.clone()));
                 }
+                Ready::Phone(next) => phone = next.map(|Opened(next)| *next),
+                Ready::PhoneOutput(Opened(output)) => {
+                    if let Some(phone) = &mut phone {
+                        phone.output = Some(output);
+                    }
+                }
             }
+        }
+        if let Some(phone) = &mut phone {
+            phone.feed(&wake);
         }
         if let Some(c) = &mut capture
             && let Err(error) = c.drain(&mut captured)
@@ -537,7 +583,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
             }
         }
         wake.signal();
-        let mut events = [signal.0; 3];
+        let mut events = [signal.0; 4];
         let mut count = 1;
         if let Some(r) = &render {
             events[count] = r.event.as_handle().0;
@@ -547,8 +593,13 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
             events[count] = c.event.as_handle().0;
             count += 1;
         }
+        if let Some(output) = phone.as_ref().and_then(|phone| phone.output.as_ref()) {
+            events[count] = output.event.as_handle().0;
+            count += 1;
+        }
         // SAFETY: each handle stays open across the wait: the signal for the
-        // whole loop, the device events while `render` and `capture` own them.
+        // whole loop, the device events while `render`, `capture` and `phone`
+        // own them.
         unsafe { WaitForMultipleObjects(count as u32, events.as_ptr(), 0, INFINITE) };
     }
     STOP_SIGNAL.store(std::ptr::null_mut(), Ordering::Release);

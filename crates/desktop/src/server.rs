@@ -47,6 +47,19 @@ pub enum CaptureOperation {
     Route(Route, oneshot::Sender<Option<CaptureRoute>>),
     /// Replaces what listening changes on its output; `None` undoes it all.
     Hold(Option<Hold>, oneshot::Sender<()>),
+    /// Plays the phone's audio on `route`'s output, or with `None` stops.
+    Phone(Option<Route>, oneshot::Sender<Option<PhonePort>>),
+}
+/// The output stream that plays the phone's audio, as the network sees it.
+/// Its callback asks for frames through `demand`, like the microphone's.
+pub struct PhonePort {
+    /// Interleaved stereo samples.
+    pub pcm: PcmProducer,
+    pub demand: rtrb::Consumer<Demand>,
+    /// Tells the callback to drop what is queued.
+    pub reset: Arc<AtomicBool>,
+    /// Set when the stream fails or its output goes away for good.
+    pub fault: Arc<AtomicBool>,
 }
 pub type Resolved = tokio::sync::watch::Receiver<Option<String>>;
 pub struct CaptureRoute {
@@ -659,6 +672,16 @@ pub fn hold(ports: &Ports, hold: Option<Hold>) -> Pending<()> {
         ports,
         move |tx| CaptureOperation::Hold(hold, tx),
         Duration::from_secs(2),
+    )
+}
+
+/// `None` when the audio thread could not play on `route`'s output, or
+/// after it stopped playing with `route` `None`.
+pub fn play_phone(ports: &Ports, route: Option<Route>) -> Pending<Option<PhonePort>> {
+    command(
+        ports,
+        move |tx| CaptureOperation::Phone(route, tx),
+        Duration::from_secs(3),
     )
 }
 

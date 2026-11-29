@@ -1,5 +1,6 @@
 mod capture;
 mod output;
+mod phone;
 
 use super::mic::{Backoff, Control, render};
 use crate::log::{debug, error, warning};
@@ -200,7 +201,7 @@ fn start(
     })
 }
 
-/// Answers the network side's capture commands on the PipeWire thread.
+/// Answers the network side's audio commands on the PipeWire thread.
 fn answer(
     core: pw::core::CoreRc,
     graph: Rc<capture::Graph>,
@@ -208,6 +209,7 @@ fn answer(
     wake: Wake,
 ) -> impl Fn(CaptureCommand) {
     let capture = RefCell::new(capture);
+    let phone = RefCell::new(None);
     move |(operation, _permit)| match operation {
         CaptureOperation::Active(active, reply) => {
             let applied = capture
@@ -232,6 +234,19 @@ fn answer(
         CaptureOperation::Hold(hold, reply) => {
             graph.hold(hold);
             let _ = reply.send(());
+        }
+        CaptureOperation::Phone(route, reply) => {
+            phone.replace(None);
+            let opened = route.and_then(|route| {
+                phone::Phone::open(&core, &route, wake.clone())
+                    .inspect_err(|error| warning!("cannot play the phone: {error}"))
+                    .ok()
+            });
+            let port = opened.map(|(stream, port)| {
+                phone.replace(Some(stream));
+                port
+            });
+            let _ = reply.send(port);
         }
     }
 }

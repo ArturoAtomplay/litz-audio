@@ -19,7 +19,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 mod capture;
+mod phone;
 use capture::{Capture, Holding};
+use phone::Phone;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -436,7 +438,7 @@ fn serve_connected(
     let (demand_tx, demand_rx) = rtrb::RingBuffer::new(8);
     let microphone = Microphone::open(server, consumer, control.clone(), demand_tx, wake.clone())?;
     let (changed, outputs) = subscribe(server);
-    let (mut capture, opened) = Capture::open(server, &route, wake.clone())
+    let (capture, opened) = Capture::open(server, &route, wake.clone())
         .inspect_err(|error| warning!("capture route unavailable: {error}"))
         .ok()
         .unzip();
@@ -469,26 +471,21 @@ fn serve_connected(
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
     };
     let network = crate::server::start(claim, ports, || stop(0))?;
-    let mut holding = Holding::default();
+    let mut listening = Listening {
+        capture,
+        holding: Holding::default(),
+        phone: None,
+    };
     let result = pump(
         server,
         &microphone,
-        &mut capture,
-        &mut holding,
+        &mut listening,
         &commands,
         &changed,
         &wake,
     );
     let finished = network.finish();
-    if server.healthy() {
-        if let Err(error) = holding.set(server, None) {
-            warning!("could not restore the listened output: {error}");
-        }
-        crate::settings::forget_held_output()?;
-    }
-    if let Some(capture) = capture {
-        capture.close();
-    }
+    listening.close(server)?;
     microphone.close(server);
     server.finish();
     control.report();
@@ -519,12 +516,97 @@ fn subscribe(server: &mut Server) -> (Rc<Cell<bool>>, tokio::sync::watch::Receiv
     (changed, outputs)
 }
 
+/// What litzd does with the computer's outputs for the phone that listens:
+/// capture one, hold it muted, or play the phone's audio on it.
+struct Listening {
+    capture: Option<Capture>,
+    holding: Holding,
+    phone: Option<Phone>,
+}
+
+impl Listening {
+    /// Undoes the hold and closes the streams, before litzd leaves the server.
+    fn close(mut self, server: &mut Server) -> Result<()> {
+        if server.healthy() {
+            if let Err(error) = self.holding.set(server, None) {
+                warning!("could not restore the listened output: {error}");
+            }
+            crate::settings::forget_held_output()?;
+        }
+        if let Some(phone) = self.phone.take() {
+            phone.close();
+        }
+        if let Some(capture) = self.capture.take() {
+            capture.close();
+        }
+        Ok(())
+    }
+
+    fn handle(
+        &mut self,
+        server: &mut Server,
+        operation: CaptureOperation,
+        wake: &Wake,
+    ) -> Result<()> {
+        match operation {
+            CaptureOperation::Active(active, reply) => {
+                let applied = self
+                    .capture
+                    .as_mut()
+                    .is_some_and(|capture| capture.set_active(server, active).is_ok());
+                let _ = reply.send(applied);
+            }
+            CaptureOperation::Inventory(reply) => {
+                let _ = reply.send(capture::outputs(server).map_err(|e| e.to_string()));
+            }
+            CaptureOperation::Route(route, reply) => {
+                let opened = match Capture::open(server, &route, wake.clone()) {
+                    Ok((next, opened)) => {
+                        if let Some(old) = self.capture.replace(next) {
+                            old.close();
+                        }
+                        Some(opened)
+                    }
+                    Err(error) => {
+                        warning!("capture route unavailable: {error}");
+                        None
+                    }
+                };
+                let _ = reply.send(opened);
+            }
+            CaptureOperation::Hold(hold, reply) => {
+                self.holding.set(server, hold)?;
+                let _ = reply.send(());
+            }
+            CaptureOperation::Phone(route, reply) => {
+                if let Some(phone) = self.phone.take() {
+                    phone.close();
+                }
+                let opened = route.and_then(|route| {
+                    Phone::open(server, &route, wake.clone())
+                        .inspect_err(|error| warning!("cannot play the phone: {error}"))
+                        .ok()
+                });
+                let port = opened.map(|(phone, port)| {
+                    self.phone = Some(phone);
+                    port
+                });
+                let _ = reply.send(port);
+            }
+        }
+        if server.healthy() {
+            Ok(())
+        } else {
+            Err("PulseAudio connection lost".into())
+        }
+    }
+}
+
 /// Runs the PulseAudio loop until litzd stops or the server fails.
 fn pump(
     server: &mut Server,
     microphone: &Microphone,
-    capture: &mut Option<Capture>,
-    holding: &mut Holding,
+    listening: &mut Listening,
     commands: &mpsc::Receiver<CaptureCommand>,
     changed: &Cell<bool>,
     wake: &Wake,
@@ -538,62 +620,20 @@ fn pump(
             return Err("PulseAudio closed the virtual microphone".into());
         }
         let mut refresh = changed.replace(false);
-        if refresh && let Some(capture) = capture {
+        if refresh && let Some(capture) = &listening.capture {
             capture.follow(server.default_sink()?);
         }
         while let Ok((operation, _permit)) = commands.try_recv() {
-            handle(server, capture, holding, operation, wake)?;
+            listening.handle(server, operation, wake)?;
             refresh = true;
         }
         if refresh {
-            holding.refresh(server, capture.as_ref())?;
+            listening
+                .holding
+                .refresh(server, listening.capture.as_ref())?;
         }
     }
     Ok(())
-}
-
-fn handle(
-    server: &mut Server,
-    capture: &mut Option<Capture>,
-    holding: &mut Holding,
-    operation: CaptureOperation,
-    wake: &Wake,
-) -> Result<()> {
-    match operation {
-        CaptureOperation::Active(active, reply) => {
-            let applied = capture
-                .as_mut()
-                .is_some_and(|capture| capture.set_active(server, active).is_ok());
-            let _ = reply.send(applied);
-        }
-        CaptureOperation::Inventory(reply) => {
-            let _ = reply.send(capture::outputs(server).map_err(|e| e.to_string()));
-        }
-        CaptureOperation::Route(route, reply) => {
-            let opened = match Capture::open(server, &route, wake.clone()) {
-                Ok((next, opened)) => {
-                    if let Some(old) = capture.replace(next) {
-                        old.close();
-                    }
-                    Some(opened)
-                }
-                Err(error) => {
-                    warning!("capture route unavailable: {error}");
-                    None
-                }
-            };
-            let _ = reply.send(opened);
-        }
-        CaptureOperation::Hold(hold, reply) => {
-            holding.set(server, hold)?;
-            let _ = reply.send(());
-        }
-    }
-    if server.healthy() {
-        Ok(())
-    } else {
-        Err("PulseAudio connection lost".into())
-    }
 }
 
 #[cfg(test)]

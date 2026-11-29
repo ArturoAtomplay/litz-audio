@@ -1061,6 +1061,153 @@ async fn muting_the_computer_while_listening_keeps_the_audio_and_is_undone() {
     );
     drop(connection);
 }
+/// Sends a 400 Hz tone at a quarter of full scale as the phone's audio, in
+/// real time, until `stop` is set.
+fn send_tone(
+    connection: quinn::Connection,
+    config: Config,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    use litz_core::protocol::{FRAME, MAX_DATAGRAM};
+    tokio::spawn(async move {
+        let mut encoder = litz_core::media::codec::Encoder::try_new(config).unwrap();
+        let mut packet = [0; MAX_DATAGRAM];
+        let mut pcm = [0.0; FRAME * 2];
+        let mut ticks = tokio::time::interval(Duration::from_millis(10));
+        let mut phase = 0usize;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            ticks.tick().await;
+            for frame in pcm.as_chunks_mut::<2>().0 {
+                let sample = 0.25 * (std::f32::consts::TAU * 400.0 * phase as f32 / 48_000.0).sin();
+                *frame = [sample; 2];
+                phase += 1;
+            }
+            let limit = connection.max_datagram_size().unwrap_or(0);
+            let size = encoder.encode(&pcm, &mut packet, limit).unwrap();
+            let _ = connection.send_datagram(packet[..size].to_vec().into());
+        }
+    })
+}
+
+/// The level of what `sink` plays over one second, recorded from its monitor.
+fn sink_level(directory: &std::path::Path, sink: &str) -> f32 {
+    let mut recorder = tool(directory, "pw-cat");
+    recorder
+        .args([
+            "-r",
+            "--raw",
+            "--format",
+            "f32",
+            "--rate",
+            "48000",
+            "--channels",
+            "2",
+        ])
+        .args([
+            "--target",
+            sink,
+            "-P",
+            "{ stream.capture.sink = true }",
+            "-",
+        ]);
+    level(recorder)
+}
+
+/// The level `recorder` prints as raw stereo f32 over one second.
+fn level(mut recorder: Command) -> f32 {
+    let mut recorder = recorder.stdout(Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = recorder.kill();
+    let recorded = recorder.wait_with_output().unwrap().stdout;
+    let samples: Vec<f32> = recorded
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_ne_bytes(*bytes))
+        .collect();
+    let tail = &samples[samples.len() / 2..];
+    (tail.iter().map(|sample| sample * sample).sum::<f32>() / tail.len().max(1) as f32).sqrt()
+}
+
+fn phone_audio(epoch: u32) -> Config {
+    Config {
+        stream: Stream::Phone,
+        epoch: std::num::NonZeroU32::new(epoch).unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires pipewire and wireplumber executables; run in nix develop"]
+async fn the_phones_audio_plays_on_the_listened_output() {
+    let session = Sound::PipeWire {
+        config: HOLD,
+        wireplumber: true,
+    };
+    let agent = start("phone-audio", session).await;
+    let directory = agent.directory.clone();
+    let (connection, mut control) = owner(&agent).await;
+    let quiet = sink_level(&directory, "test.a");
+    assert!(quiet < 0.01, "the output already plays: {quiet}");
+
+    let phone = phone_audio(1);
+    let started = status(&mut control, 3, Message::Start(phone)).await;
+    assert_eq!(started.1, [None, Some(phone)]);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = send_tone(connection.clone(), phone, stop.clone());
+    let level = tokio::task::spawn_blocking(move || sink_level(&directory, "test.a"))
+        .await
+        .unwrap();
+    assert!(
+        level > 0.1,
+        "the phone is not heard on the computer: {level}"
+    );
+    assert_eq!(
+        refused(&mut control, 4, Message::Start(playback(1))).await,
+        Code::Busy,
+        "only one listening direction runs"
+    );
+
+    let stopped = status(
+        &mut control,
+        5,
+        Message::Stop {
+            stream: Stream::Phone,
+        },
+    )
+    .await;
+    assert_eq!(stopped.1, [None, None]);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sender.await.unwrap();
+    let nodes = run(&agent.directory, "pw-cli", &["ls", "Node"]);
+    assert!(
+        !nodes.contains("litz.phone"),
+        "the phone's stream stayed: {nodes}"
+    );
+    let listening = playback(2);
+    let started = status(&mut control, 6, Message::Start(listening)).await;
+    assert_eq!(started.1, [None, Some(listening)]);
+
+    status(
+        &mut control,
+        7,
+        Message::Stop {
+            stream: Stream::Playback,
+        },
+    )
+    .await;
+    status(&mut control, 8, Message::Start(phone_audio(3))).await;
+    assert!(run(&agent.directory, "pw-cli", &["ls", "Node"]).contains("litz.phone"));
+    connection.close(0u8.into(), b"gone");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while run(&agent.directory, "pw-cli", &["ls", "Node"]).contains("litz.phone") {
+        assert!(
+            Instant::now() < deadline,
+            "the phone's stream outlived its phone"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(agent.fixture);
+}
 
 /// litzd left these behind when it was killed; it must replace them.
 const PULSE: &str = r#"
@@ -1139,6 +1286,54 @@ async fn pulseaudio_carries_the_phone_voice_to_its_microphone() {
         loudest > 0.2,
         "the phone's voice did not reach litz.microphone: {loudest}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires the pulseaudio executable; run in nix develop"]
+async fn pulseaudio_plays_the_phones_audio_on_the_listened_output() {
+    let agent = start("pulse-phone", Sound::Pulse { script: PULSE }).await;
+    let directory = agent.directory.clone();
+    let (connection, mut control) = owner(&agent).await;
+    let phone = phone_audio(1);
+    let started = status(&mut control, 3, Message::Start(phone)).await;
+    assert_eq!(started.1, [None, Some(phone)]);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = send_tone(connection.clone(), phone, stop.clone());
+    let monitor = directory.clone();
+    let heard = tokio::task::spawn_blocking(move || {
+        // A null sink sleeps through its first default-latency block.
+        (0..4).any(|_| {
+            let mut recorder = tool(&monitor, "parec");
+            recorder.args([
+                "--raw",
+                "--format=float32le",
+                "--rate=48000",
+                "--channels=2",
+                "--device=test.a.monitor",
+            ]);
+            level(recorder) > 0.1
+        })
+    })
+    .await
+    .unwrap();
+    assert!(heard, "the phone is not heard on the computer");
+    let stopped = status(
+        &mut control,
+        4,
+        Message::Stop {
+            stream: Stream::Phone,
+        },
+    )
+    .await;
+    assert_eq!(stopped.1, [None, None]);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    sender.await.unwrap();
+    let inputs = run(&directory, "pactl", &["list", "short", "sink-inputs"]);
+    assert!(
+        inputs.trim().lines().count() <= 1,
+        "the phone's stream stayed: {inputs}"
+    );
+    drop(agent.fixture);
 }
 
 #[tokio::test(flavor = "current_thread")]

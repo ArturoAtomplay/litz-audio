@@ -4,8 +4,8 @@ use crate::log::{info, warning};
 use crate::media::Media;
 use crate::pairing::Hub;
 use crate::server::{
-    CaptureRoute, Pending, Ports, capture_active, desktop_routes, find_endpoint, hold,
-    install_capture, inventory, listed, open_capture, remember_label, routes,
+    CaptureRoute, Pending, PhonePort, Ports, capture_active, desktop_routes, find_endpoint, hold,
+    install_capture, inventory, listed, open_capture, play_phone, remember_label, routes,
 };
 use litz_core::{
     media::{
@@ -95,6 +95,12 @@ enum RouteWork {
     },
     /// Saves which output Litz holds muted.
     SaveHeld { task: Pending<()> },
+    /// Opens the output stream for a phone audio start.
+    PlayPhone {
+        request_id: u32,
+        config: Config,
+        task: Pending<Option<PhonePort>>,
+    },
 }
 
 enum RouteDone {
@@ -102,6 +108,7 @@ enum RouteDone {
     Apply(Result<Applied>),
     Reopen(Result<Option<CaptureRoute>>),
     Saved(Result<()>),
+    Playing(Result<Option<PhonePort>>),
 }
 
 async fn route_done(work: &mut RouteWork) -> RouteDone {
@@ -110,6 +117,7 @@ async fn route_done(work: &mut RouteWork) -> RouteDone {
         RouteWork::Apply { task, .. } => RouteDone::Apply(task.await),
         RouteWork::Reopen { task, .. } => RouteDone::Reopen(task.await),
         RouteWork::SaveHeld { task } => RouteDone::Saved(task.await),
+        RouteWork::PlayPhone { task, .. } => RouteDone::Playing(task.await),
     }
 }
 
@@ -178,6 +186,7 @@ struct Streaming<'a> {
     hold: Option<Hold>,
     /// The computer's media player, while the phone listens to the computer.
     media: Option<Media>,
+    phone: Option<PhoneAudio>,
     advertised: DesktopRoutes,
     packet: [u8; MAX_DATAGRAM],
     sender: MediaSender,
@@ -194,6 +203,7 @@ pub async fn run(
     let mut stream = Streaming::new(c, control, ports, hub, advertised);
     let result = stream.serve().await;
     stream.release_output().await;
+    stream.stop_phone().await;
     stream.ports.reset.store(true, Ordering::Release);
     let next = match stream.voice_change.take() {
         Some(VoiceChange::Committing { next, .. }) => next,
@@ -231,6 +241,7 @@ impl<'a> Streaming<'a> {
             mute_output: false,
             hold: None,
             media: None,
+            phone: None,
             advertised,
             packet: [0; MAX_DATAGRAM],
             sender: MediaSender::default(),
@@ -337,10 +348,20 @@ impl<'a> Streaming<'a> {
     /// Undoes the hold when the session ends. A save still running would
     /// otherwise land after the one that forgets the held output.
     async fn release_output(&mut self) {
-        if let Some(RouteWork::SaveHeld { task }) = self.route_work.take()
-            && let Err(error) = task.await
-        {
-            warning!("could not save the muted output: {error}");
+        match self.route_work.take() {
+            Some(RouteWork::PlayPhone { task, .. }) => {
+                if let Ok(Some(_)) = task.await
+                    && let Err(error) = play_phone(self.ports, None).await
+                {
+                    warning!("could not stop playing the phone: {error}");
+                }
+            }
+            Some(RouteWork::SaveHeld { task }) => {
+                if let Err(error) = task.await {
+                    warning!("could not save the muted output: {error}");
+                }
+            }
+            _ => (),
         }
         if self.hold.take().is_some()
             && let Err(error) = hold(self.ports, None).await
@@ -621,6 +642,21 @@ impl<'a> Streaming<'a> {
                 }
                 Ok(())
             }
+            (
+                Some(RouteWork::PlayPhone {
+                    request_id, config, ..
+                }),
+                RouteDone::Playing(opened),
+            ) => {
+                let Some(port) = opened? else {
+                    warning!("cannot play the phone on {}", self.describe());
+                    return self.error(request_id, Code::RouteConflict).await;
+                };
+                self.phone = Some(PhoneAudio::new(Receiver::try_new(config)?, port));
+                self.session.start(config).map_err(|_| "start")?;
+                info!("playing the phone on {}", self.describe());
+                self.reply(request_id, self.status()).await
+            }
             _ => Err("route work out of order".into()),
         }
     }
@@ -719,11 +755,21 @@ impl<'a> Streaming<'a> {
         if config.stream == Stream::Mic && self.mic_start.is_some() {
             return error(Code::Busy);
         }
-        if config.stream == Stream::Phone {
-            return error(Code::Unsupported);
-        }
         if let Err(code) = self.session.validate_start(config) {
             return error(code);
+        }
+        if config.stream == Stream::Phone {
+            if let Some(phone) = &mut self.phone {
+                phone.receiver = Receiver::try_new(config)?;
+                self.session.start(config).map_err(|_| "start")?;
+                return Ok(Some(self.status()));
+            }
+            self.route_work = Some(RouteWork::PlayPhone {
+                request_id,
+                config,
+                task: play_phone(self.ports, Some(self.ports.route.clone())),
+            });
+            return Ok(None);
         }
         if config.stream == Stream::Mic {
             if !self.ports.mic_available.load(Ordering::Acquire) {
@@ -843,7 +889,7 @@ impl<'a> Streaming<'a> {
                 self.captured_frames = 0;
                 self.drain_capture();
             }
-            Stream::Phone => (),
+            Stream::Phone => self.stop_phone().await,
         }
         Ok(self.status())
     }
@@ -939,11 +985,17 @@ impl<'a> Streaming<'a> {
     }
 
     fn datagram(&mut self, datagram: &[u8]) -> Result<()> {
+        let arrival = self.origin.elapsed().as_secs_f64();
+        if let Some(phone) = &mut self.phone
+            && phone.receiver.push(datagram, arrival).is_ok()
+        {
+            return Ok(());
+        }
         let Some(receiver) = &mut self.receiver else {
             return Ok(());
         };
         let generation = receiver.generation();
-        let _ = receiver.push(datagram, self.origin.elapsed().as_secs_f64());
+        let _ = receiver.push(datagram, arrival);
         if receiver.generation() != generation {
             self.mic.clear();
             self.ports.reset.store(true, Ordering::Release);
@@ -959,7 +1011,29 @@ impl<'a> Streaming<'a> {
             return Err("Virtual microphone endpoint disconnected".into());
         }
         self.fill_demand().await?;
+        self.play_phone().await?;
         self.send_capture().await
+    }
+
+    async fn play_phone(&mut self) -> Result<()> {
+        let Some(phone) = &mut self.phone else {
+            return Ok(());
+        };
+        if !phone.port.fault.load(Ordering::Acquire) {
+            return phone.fill(self.origin);
+        }
+        warning!("the phone's audio could not play on {}", self.describe());
+        self.stop_phone().await;
+        self.session.stop(Stream::Phone);
+        self.error(0, Code::RouteConflict).await
+    }
+
+    async fn stop_phone(&mut self) {
+        if self.phone.take().is_some()
+            && let Err(error) = play_phone(self.ports, None).await
+        {
+            warning!("could not stop playing the phone: {error}");
+        }
     }
 
     async fn fill_demand(&mut self) -> Result<()> {
@@ -1055,6 +1129,69 @@ impl<'a> Streaming<'a> {
 
 /// Decoded microphone audio not yet written to the virtual microphone:
 /// `samples[offset..len]`.
+/// The phone's own audio on its way to the computer's output: decoded as
+/// the output's callback asks for it, so the receiver follows its clock.
+struct PhoneAudio {
+    receiver: Receiver,
+    port: PhonePort,
+    /// Decoded samples not yet queued: `block[offset..len]`.
+    block: [f32; CHUNK * 2],
+    offset: usize,
+    len: usize,
+}
+
+impl PhoneAudio {
+    fn new(receiver: Receiver, port: PhonePort) -> Self {
+        Self {
+            receiver,
+            port,
+            block: [0.0; CHUNK * 2],
+            offset: 0,
+            len: 0,
+        }
+    }
+
+    fn fill(&mut self, origin: Instant) -> Result<()> {
+        while let Ok(demand) = self.port.demand.pop() {
+            let stale = demand.at.elapsed() > Duration::from_millis(40);
+            if stale || demand.reset {
+                self.receiver.clear();
+                self.offset = 0;
+                self.len = 0;
+            }
+            if stale {
+                self.port.reset.store(true, Ordering::Release);
+                continue;
+            }
+            self.receiver.set_render_quantum(demand.frames);
+            let now = demand.at.saturating_duration_since(origin).as_secs_f64();
+            let mut remaining = demand.frames * 2;
+            while remaining > 0 {
+                if self.offset == self.len {
+                    self.receiver.render(now, &mut self.block)?;
+                    self.offset = 0;
+                    self.len = self.block.len();
+                }
+                // Whole frames only, so the channels never swap.
+                let take = remaining
+                    .min(self.len - self.offset)
+                    .min(self.port.pcm.free_samples())
+                    / 2
+                    * 2;
+                if take == 0 {
+                    break;
+                }
+                self.port
+                    .pcm
+                    .push(&self.block[self.offset..self.offset + take]);
+                self.offset += take;
+                remaining -= take;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct MicBlock {
     samples: [f32; FRAME],
     offset: usize,
@@ -1313,6 +1450,7 @@ mod tests {
             CaptureOperation::Inventory(reply) => drop(reply.send(Ok(Vec::new()))),
             CaptureOperation::Route(_, reply) => drop(reply.send(None)),
             CaptureOperation::Hold(_, reply) => drop(reply.send(())),
+            CaptureOperation::Phone(_, reply) => drop(reply.send(None)),
         })
     }
 
@@ -1323,6 +1461,7 @@ mod tests {
             CaptureOperation::Inventory(reply) => drop(reply.send(Err("unavailable".into()))),
             CaptureOperation::Route(_, reply) => drop(reply.send(None)),
             CaptureOperation::Hold(_, reply) => drop(reply.send(())),
+            CaptureOperation::Phone(_, reply) => drop(reply.send(None)),
         }))?;
         let (_client, mut control) = phone(ports).await?;
         control
@@ -1375,6 +1514,7 @@ mod tests {
                 drop(reply.send(Some(capture(Some("headphones")))));
             }
             CaptureOperation::Hold(_, reply) => drop(reply.send(())),
+            CaptureOperation::Phone(_, reply) => drop(reply.send(None)),
         }))?;
         ports.capture = Some(capture(Some("headphones")));
         ports.route = chosen.clone();
@@ -1417,6 +1557,7 @@ mod tests {
                 drop(reply.send(resolved.map(|resolved| capture(Some(&resolved)))));
             }
             CaptureOperation::Hold(_, reply) => drop(reply.send(())),
+            CaptureOperation::Phone(_, reply) => drop(reply.send(None)),
         })
     }
 
@@ -1546,6 +1687,7 @@ mod tests {
             }
             CaptureOperation::Route(_, reply) => drop(reply.send(None)),
             CaptureOperation::Hold(_, reply) => drop(reply.send(())),
+            CaptureOperation::Phone(_, reply) => drop(reply.send(None)),
         }))?;
         let headphones = capture(Some("headphones"));
         let fault = headphones.fault.clone();
