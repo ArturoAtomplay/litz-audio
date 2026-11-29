@@ -1681,7 +1681,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License
-Used by: sha2 0.11.1
+Used by: sha2 0.11.2
 --------------------------------------------------------------------------------
 Copyright (c) 2016-2026 The RustCrypto Project Developers
 Copyright (c) 2016 Artyom Pavlov
@@ -2574,7 +2574,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 MIT License
-Used by: zbus 6.3.0, zbus_macros 6.5.0, zbus_utils 6.1.0
+Used by: zbus 6.5.0, zbus_macros 6.5.0, zbus_utils 6.1.0
 --------------------------------------------------------------------------------
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -2654,7 +2654,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License
-Used by: zcheapstr 1.2.0
+Used by: zcheapstr 1.4.0
 --------------------------------------------------------------------------------
 Copyright (c) 2026 Zeeshan Ali Khan & zcheapstr contributors
 
