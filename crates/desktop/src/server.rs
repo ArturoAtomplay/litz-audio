@@ -628,6 +628,7 @@ pub fn routes(ports: &Ports, mut endpoints: Vec<Endpoint>) -> DesktopRoutes {
         revision: ports.revision,
         voice: ports.voice,
         suppression_algorithms: available_suppression(),
+        output: None,
     }
 }
 

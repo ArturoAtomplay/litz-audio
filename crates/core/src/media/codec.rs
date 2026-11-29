@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 fn channels(stream: Stream) -> Channels {
     match stream {
         Stream::Mic => Channels::Mono,
-        Stream::Playback => Channels::Stereo,
+        Stream::Playback | Stream::Phone => Channels::Stereo,
     }
 }
 

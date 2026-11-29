@@ -601,6 +601,9 @@ fn sanitize(sample: f32) -> f32 {
         0.0
     }
 }
+/// The stream the phone runs in each session slot.
+const STREAMS: [Stream; 2] = [Stream::Mic, Stream::Playback];
+
 /// How often a phone that does not own the audio asks who does.
 const OBSERVE_PERIOD: Duration = Duration::from_secs(1);
 
@@ -814,7 +817,7 @@ impl Connected {
     }
     async fn stop_streams(&mut self) -> Result<()> {
         self.media.clear(); // immediate local mute before any reliable RPC
-        for stream in Stream::ALL {
+        for stream in STREAMS {
             if self.running[stream.index()].is_some()
                 && !matches!(
                     self.rpc(Message::Stop { stream }).await?,
@@ -913,12 +916,12 @@ impl Connected {
     /// Stops the running streams `enabled` leaves out and starts the rest. A
     /// stream the computer refuses is cleared from `enabled`.
     async fn run_streams(&mut self, enabled: &mut [bool; 2]) -> Result<()> {
-        for stream in Stream::ALL {
+        for stream in STREAMS {
             if !enabled[stream.index()] && self.running[stream.index()].is_some() {
                 self.stop_stream(stream).await?;
             }
         }
-        for stream in Stream::ALL {
+        for stream in STREAMS {
             if !enabled[stream.index()] || self.running[stream.index()].is_some() {
                 continue;
             }
@@ -951,7 +954,7 @@ impl Connected {
         self.media.captured_len = 0;
         self.media.microphone_level = GainLimiter::new(1.0);
         self.media.outbox.pending = None;
-        for stream in Stream::ALL {
+        for stream in STREAMS {
             let index = stream.index();
             if self.running[index].is_some() && (!wanted[index] || restarts[index]) {
                 self.stop_stream(stream).await?;
@@ -1044,7 +1047,7 @@ impl Connected {
         }
         match stream {
             Stream::Mic => self.media.encoder = None,
-            Stream::Playback => self.media.listening = None,
+            Stream::Playback | Stream::Phone => self.media.listening = None,
         }
         Ok(())
     }

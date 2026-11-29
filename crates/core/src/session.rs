@@ -127,7 +127,11 @@ impl Session {
         }
     }
 
+    /// A listening direction starts only once the other one has stopped.
     pub fn validate_start(&self, config: Config) -> Result<(), Code> {
+        if self.running[config.index()].is_some_and(|running| running.stream != config.stream) {
+            return Err(Code::Busy);
+        }
         if let Some(previous) = self.epochs[config.index()]
             && config.epoch.get().wrapping_sub(previous.get()) as i32 <= 0
         {
@@ -144,7 +148,10 @@ impl Session {
     }
 
     pub fn stop(&mut self, stream: Stream) {
-        self.running[stream.index()] = None;
+        let slot = &mut self.running[stream.index()];
+        if slot.is_some_and(|running| running.stream == stream) {
+            *slot = None;
+        }
     }
 }
 
@@ -237,5 +244,23 @@ mod pairing_tests {
         session.stop(Stream::Mic);
         assert_eq!(session.start(mic(9)), Err(Code::Invalid));
         session.start(mic(11)).unwrap();
+    }
+
+    #[test]
+    fn only_one_listening_direction_runs_at_a_time() {
+        let listen = |stream, epoch| Config {
+            stream,
+            epoch: NonZeroU32::new(epoch).unwrap(),
+        };
+        let mut session = Session::new(0);
+        session.start(listen(Stream::Playback, 1)).unwrap();
+        assert_eq!(session.start(listen(Stream::Phone, 2)), Err(Code::Busy));
+        session.start(listen(Stream::Playback, 2)).unwrap();
+        session.stop(Stream::Phone);
+        assert_eq!(session.running[1], Some(listen(Stream::Playback, 2)));
+        session.stop(Stream::Playback);
+        session.start(listen(Stream::Phone, 3)).unwrap();
+        assert_eq!(session.running[1], Some(listen(Stream::Phone, 3)));
+        assert_eq!(session.start(listen(Stream::Playback, 4)), Err(Code::Busy));
     }
 }

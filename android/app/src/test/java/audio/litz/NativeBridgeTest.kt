@@ -56,7 +56,7 @@ class NativeBridgeTest {
 
     @Test
     fun theAppReadsItsProtocolRulesFromTheEngine() {
-        assertEquals("1", PROTOCOL_VERSION)
+        assertEquals("2", PROTOCOL_VERSION)
         assertEquals(47165, defaultPort().toInt())
         assertEquals("litz-aaaaaaaaaaaaaaaa.local", mdnsHost("a".repeat(64)))
         assertEquals("192.168.1.10:47165", manualEndpoint("192.168.1.10"))

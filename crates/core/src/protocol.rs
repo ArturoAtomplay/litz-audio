@@ -4,8 +4,8 @@ use std::num::NonZeroU32;
 pub mod types;
 pub use types::*;
 
-pub const VERSION: u8 = 1;
-pub const ALPN: &[u8] = b"litz/1";
+pub const VERSION: u8 = 2;
+pub const ALPN: &[u8] = b"litz/2";
 pub const PORT: u16 = 47165;
 pub const HEADER: usize = 20;
 pub const MAX_DATAGRAM: usize = 1100;
@@ -43,24 +43,32 @@ pub mod close {
 #[serde(rename_all = "snake_case")]
 pub enum Stream {
     Mic,
+    /// The computer's output, played on the phone.
     Playback,
+    /// The phone's own playback, played on the computer.
+    Phone,
 }
 impl Stream {
-    pub const ALL: [Self; 2] = [Self::Mic, Self::Playback];
+    pub const ALL: [Self; 3] = [Self::Mic, Self::Playback, Self::Phone];
+    /// The session slot the stream runs in. Both listening directions share
+    /// one, so a session can never play each side's audio back to the other.
     pub fn index(self) -> usize {
-        self as usize
+        match self {
+            Self::Mic => 0,
+            Self::Playback | Self::Phone => 1,
+        }
     }
     pub fn channels(self) -> usize {
         match self {
             Self::Mic => 1,
-            Self::Playback => 2,
+            Self::Playback | Self::Phone => 2,
         }
     }
     /// Opus bitrate ceiling, in bits per second.
     pub fn max_bitrate(self) -> i32 {
         match self {
             Self::Mic => 80_000,
-            Self::Playback => 192_000,
+            Self::Playback | Self::Phone => 192_000,
         }
     }
     /// The bitrate congestion never pushes below, in bits per second.
@@ -132,10 +140,11 @@ impl Header {
     }
 }
 
-/// Wire schema: `{"version":1,"request_id":7,"message":{"type":"Start",
+/// Wire schema: `{"version":2,"request_id":7,"message":{"type":"Start",
 /// "payload":{"stream":"mic","epoch":1}}}`. Media is always 48 kHz in
-/// 480-frame Opus packets, mono mic and stereo playback. Status acknowledges
-/// the exact applied Start configuration. A trusted phone opens with GetState.
+/// 480-frame Opus packets, mono mic and stereo listening either way. Status
+/// acknowledges the exact applied Start configuration. A trusted phone opens
+/// with GetState.
 ///
 /// Unknown fields are skipped, so a later build may add one without breaking
 /// this reader; the record as a whole stays within MAX_CONTROL. Every bounded
@@ -161,6 +170,20 @@ pub enum Message {
     ApplyVoice {
         expected_revision: u64,
         voice: VoiceSettings,
+    },
+    /// Mutes or unmutes the listened output while the phone listens to the
+    /// computer. Litz's own mute lasts until listening ends, and capture
+    /// keeps the sound reaching the phone while it holds it.
+    MuteOutput {
+        muted: bool,
+    },
+    /// The computer's media player, pushed while the phone listens to the
+    /// computer: once when listening starts and on every change.
+    Media {
+        media: Option<MediaState>,
+    },
+    MediaControl {
+        action: MediaAction,
     },
     Start(Config),
     Stop {
@@ -259,7 +282,6 @@ impl Endpoint {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DesktopRoutes {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_runtime: Option<VoiceRuntime>,
     #[serde(deserialize_with = "bounds::text::<_, 32>")]
     pub platform: String,
@@ -268,17 +290,69 @@ pub struct DesktopRoutes {
     #[serde(deserialize_with = "bounds::at_most::<_, _, MAX_ENDPOINTS>")]
     pub endpoints: Vec<Endpoint>,
     pub effective: Option<Route>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "bounds::optional_text::<_, MAX_ENDPOINT_TEXT>"
-    )]
+    #[serde(deserialize_with = "bounds::optional_text::<_, MAX_ENDPOINT_TEXT>")]
     pub resolved: Option<String>,
     pub revision: u64,
-    #[serde(default)]
     pub voice: VoiceSettings,
-    #[serde(default, deserialize_with = "bounds::at_most::<_, _, 8>")]
+    #[serde(deserialize_with = "bounds::at_most::<_, _, 8>")]
     pub suppression_algorithms: Vec<Suppression>,
+    /// The listened output's mute, while listening and only when muting it
+    /// keeps the audio reaching the phone.
+    pub output: Option<OutputState>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputState {
+    pub muted: bool,
+    /// Litz muted it and unmutes it when listening ends.
+    pub held: bool,
+}
+/// Characters in a media player's name or a track's title, artist or album.
+pub const MAX_MEDIA_TEXT: usize = 256;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaState {
+    #[serde(deserialize_with = "bounds::text::<_, MAX_MEDIA_TEXT>")]
+    pub player: String,
+    #[serde(deserialize_with = "bounds::optional_text::<_, MAX_MEDIA_TEXT>")]
+    pub title: Option<String>,
+    #[serde(deserialize_with = "bounds::optional_text::<_, MAX_MEDIA_TEXT>")]
+    pub artist: Option<String>,
+    #[serde(deserialize_with = "bounds::optional_text::<_, MAX_MEDIA_TEXT>")]
+    pub album: Option<String>,
+    pub status: MediaStatus,
+    pub actions: MediaActions,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaStatus {
+    Playing,
+    Paused,
+    Stopped,
+}
+/// What the player accepts right now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaActions {
+    pub play: bool,
+    pub pause: bool,
+    pub next: bool,
+    pub previous: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaAction {
+    Play,
+    Pause,
+    Next,
+    Previous,
+}
+/// `text` as a media field: `None` when empty, control characters replaced
+/// and shortened to `MAX_MEDIA_TEXT` characters.
+pub fn media_text(text: &str) -> Option<String> {
+    let printable: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text: String = printable.trim().chars().take(MAX_MEDIA_TEXT).collect();
+    if text.is_empty() { None } else { Some(text) }
 }
 /// Actual effects state, independent of the saved user preference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,16 +550,16 @@ mod tests {
     #[test]
     fn unknown_fields_are_skipped_at_every_level() {
         for json in [
-            r#"{"version":1,"request_id":1,"message":{"type":"GetState","payload":{}},"extra":0}"#,
-            r#"{"version":1,"request_id":1,"message":{"type":"GetState","payload":{},"extra":0}}"#,
-            r#"{"version":1,"request_id":1,"message":{"type":"Stop","payload":{"stream":"mic","extra":0}}}"#,
-            r#"{"version":1,"request_id":1,"message":{"type":"Start","payload":{"stream":"mic","epoch":1,"extra":0}}}"#,
-            r#"{"version":1,"request_id":1,"message":{"type":"ApplyVoice","payload":{"expected_revision":1,"voice":{"auto_level":true,"extra":{"nested":[1,2]}}}}}"#,
+            r#"{"version":2,"request_id":1,"message":{"type":"GetState","payload":{}},"extra":0}"#,
+            r#"{"version":2,"request_id":1,"message":{"type":"GetState","payload":{},"extra":0}}"#,
+            r#"{"version":2,"request_id":1,"message":{"type":"Stop","payload":{"stream":"mic","extra":0}}}"#,
+            r#"{"version":2,"request_id":1,"message":{"type":"Start","payload":{"stream":"mic","epoch":1,"extra":0}}}"#,
+            r#"{"version":2,"request_id":1,"message":{"type":"ApplyVoice","payload":{"expected_revision":1,"voice":{"auto_level":true,"extra":{"nested":[1,2]}}}}}"#,
         ] {
             assert!(Record::decode(json.as_bytes()).is_ok(), "{json}");
         }
         let oversized = format!(
-            r#"{{"version":1,"request_id":1,"message":{{"type":"GetState","payload":{{}}}},"extra":"{}"}}"#,
+            r#"{{"version":2,"request_id":1,"message":{{"type":"GetState","payload":{{}}}},"extra":"{}"}}"#,
             "x".repeat(MAX_CONTROL)
         );
         assert!(Record::decode(oversized.as_bytes()).is_err());
@@ -494,7 +568,7 @@ mod tests {
     fn pairing_names_are_short_and_printable() {
         let request = |name: &str| {
             format!(
-                r#"{{"version":1,"request_id":1,"message":{{"type":"PairRequest","payload":{{"id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":{},"commitment":[{}]}}}}}}"#,
+                r#"{{"version":2,"request_id":1,"message":{{"type":"PairRequest","payload":{{"id":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"name":{},"commitment":[{}]}}}}}}"#,
                 serde_json::to_string(name).unwrap(),
                 vec!["0"; 32].join(",")
             )
@@ -525,11 +599,15 @@ mod tests {
                     revision: 3,
                     voice: VoiceSettings::default(),
                     suppression_algorithms: vec![],
+                    output: Some(OutputState {
+                        muted: true,
+                        held: false,
+                    }),
                 }),
             },
         );
         let wire = record.encode().unwrap();
-        assert_eq!(&wire[4..], br#"{"version":1,"request_id":9,"message":{"type":"Capabilities","payload":{"desktop":{"platform":"Linux","name":"Studio","endpoints":[{"name":"alsa_output.usb","label":"USB headset"}],"effective":{"Mirror":{"name":null}},"revision":3,"voice":{"suppression":"none","auto_level":false,"eq_db":[0,0,0]},"suppression_algorithms":[]}}}}"#);
+        assert_eq!(&wire[4..], br#"{"version":2,"request_id":9,"message":{"type":"Capabilities","payload":{"desktop":{"voice_runtime":null,"platform":"Linux","name":"Studio","endpoints":[{"name":"alsa_output.usb","label":"USB headset"}],"effective":{"Mirror":{"name":null}},"resolved":null,"revision":3,"voice":{"suppression":"none","auto_level":false,"eq_db":[0,0,0]},"suppression_algorithms":[],"output":{"muted":true,"held":false}}}}}"#);
         assert!(Record::decode(&wire[4..]).is_ok());
         let mut oversized: serde_json::Value = serde_json::from_slice(&wire[4..]).unwrap();
         oversized["message"]["payload"]["desktop"]["endpoints"] = serde_json::json!(vec![
@@ -561,6 +639,7 @@ mod tests {
                     revision: 0,
                     voice: VoiceSettings::default(),
                     suppression_algorithms: Vec::new(),
+                    output: None,
                 }),
             },
         );
@@ -600,7 +679,7 @@ mod tests {
             },
         );
         let wire = record.encode().unwrap();
-        assert_eq!(&wire[4..], br#"{"version":1,"request_id":4,"message":{"type":"ApplySettings","payload":{"expected_revision":3,"route":{"Mirror":{"name":"alsa_output.usb"}}}}}"#);
+        assert_eq!(&wire[4..], br#"{"version":2,"request_id":4,"message":{"type":"ApplySettings","payload":{"expected_revision":3,"route":{"Mirror":{"name":"alsa_output.usb"}}}}}"#);
         assert!(Record::decode(&wire[4..]).is_ok());
     }
     #[test]
@@ -612,27 +691,105 @@ mod tests {
         let wire = Record::new(2, Message::Start(config)).encode().unwrap();
         assert_eq!(
             &wire[4..],
-            br#"{"version":1,"request_id":2,"message":{"type":"Start","payload":{"stream":"playback","epoch":3}}}"#
+            br#"{"version":2,"request_id":2,"message":{"type":"Start","payload":{"stream":"playback","epoch":3}}}"#
         );
         for invalid in [
-            br#"{"version":1,"request_id":2,"message":{"type":"Start","payload":{"stream":2,"epoch":3}}}"#
+            br#"{"version":2,"request_id":2,"message":{"type":"Start","payload":{"stream":2,"epoch":3}}}"#
                 .as_slice(),
-            br#"{"version":1,"request_id":2,"message":{"type":"Start","payload":{"stream":"mic","epoch":0}}}"#,
+            br#"{"version":2,"request_id":2,"message":{"type":"Start","payload":{"stream":"mic","epoch":0}}}"#,
         ] {
             assert!(Record::decode(invalid).is_err());
         }
+    }
+    #[test]
+    fn both_listening_directions_share_one_session_slot() {
+        assert_eq!(Stream::Playback.index(), Stream::Phone.index());
+        assert_ne!(Stream::Mic.index(), Stream::Phone.index());
+        assert_eq!(Stream::Phone.channels(), 2);
+        let config = Config {
+            stream: Stream::Phone,
+            epoch: NonZeroU32::MIN,
+        };
+        let wire = Record::new(1, Message::Start(config)).encode().unwrap();
+        assert_eq!(
+            &wire[4..],
+            br#"{"version":2,"request_id":1,"message":{"type":"Start","payload":{"stream":"phone","epoch":1}}}"#
+        );
+        let mut packet = [0; HEADER + 1];
+        Header {
+            config,
+            sequence: 0,
+            timestamp: 0,
+        }
+        .write(&mut packet)
+        .unwrap();
+        assert!(Header::parse(&packet, config, MAX_DATAGRAM).is_ok());
+        let playback = Config {
+            stream: Stream::Playback,
+            ..config
+        };
+        assert!(Header::parse(&packet, playback, MAX_DATAGRAM).is_err());
+    }
+    #[test]
+    fn media_golden_wire_format_and_bounds() {
+        let media = MediaState {
+            player: "Spotify".into(),
+            title: Some("Song".into()),
+            artist: None,
+            album: None,
+            status: MediaStatus::Playing,
+            actions: MediaActions {
+                pause: true,
+                next: true,
+                ..MediaActions::default()
+            },
+        };
+        let wire = Record::new(
+            0,
+            Message::Media {
+                media: Some(media.clone()),
+            },
+        )
+        .encode()
+        .unwrap();
+        assert_eq!(
+            &wire[4..],
+            br#"{"version":2,"request_id":0,"message":{"type":"Media","payload":{"media":{"player":"Spotify","title":"Song","artist":null,"album":null,"status":"playing","actions":{"play":false,"pause":true,"next":true,"previous":false}}}}}"#
+        );
+        let control = Record::new(
+            3,
+            Message::MediaControl {
+                action: MediaAction::Previous,
+            },
+        );
+        assert_eq!(
+            &control.encode().unwrap()[4..],
+            br#"{"version":2,"request_id":3,"message":{"type":"MediaControl","payload":{"action":"previous"}}}"#
+        );
+        let mut long: serde_json::Value = serde_json::from_slice(&wire[4..]).unwrap();
+        long["message"]["payload"]["media"]["title"] = "x".repeat(MAX_MEDIA_TEXT + 1).into();
+        assert!(Record::decode(&serde_json::to_vec(&long).unwrap()).is_err());
+        long["message"]["payload"]["media"]["title"] = "".into();
+        assert!(Record::decode(&serde_json::to_vec(&long).unwrap()).is_err());
+    }
+    #[test]
+    fn media_text_is_printable_bounded_and_never_empty() {
+        assert_eq!(media_text("  \n "), None);
+        assert_eq!(media_text("a\tb\n").as_deref(), Some("a b"));
+        let long = media_text(&"ñ".repeat(MAX_MEDIA_TEXT + 5)).unwrap();
+        assert_eq!(long.chars().count(), MAX_MEDIA_TEXT);
     }
     #[test]
     fn framing_and_validation() {
         let record = Record::new(7, Message::GetState {});
         assert_eq!(
             &record.encode().unwrap()[4..],
-            br#"{"version":1,"request_id":7,"message":{"type":"GetState","payload":{}}}"#
+            br#"{"version":2,"request_id":7,"message":{"type":"GetState","payload":{}}}"#
         );
         assert!(Record::decode(&vec![b' '; MAX_CONTROL + 1]).is_err());
         assert!(
             Record::decode(
-                br#"{"version":2,"request_id":7,"message":{"type":"GetState","payload":{}}}"#
+                br#"{"version":3,"request_id":7,"message":{"type":"GetState","payload":{}}}"#
             )
             .is_err()
         );

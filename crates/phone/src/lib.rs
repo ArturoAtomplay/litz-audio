@@ -17,7 +17,7 @@ use host as platform;
 
 pub use identity::Identity;
 use litz_core::protocol::{
-    Code, DesktopRoutes, Endpoint, InputSensitivity, Route, Suppression, VoiceRuntime,
+    Code, DesktopRoutes, Endpoint, InputSensitivity, OutputState, Route, Suppression, VoiceRuntime,
     VoiceSettings,
 };
 use std::net::SocketAddr;
@@ -112,6 +112,12 @@ struct Endpoint {
 }
 
 #[uniffi::remote(Record)]
+struct OutputState {
+    muted: bool,
+    held: bool,
+}
+
+#[uniffi::remote(Record)]
 struct DesktopRoutes {
     voice_runtime: Option<VoiceRuntime>,
     platform: String,
@@ -122,4 +128,5 @@ struct DesktopRoutes {
     revision: u64,
     voice: VoiceSettings,
     suppression_algorithms: Vec<Suppression>,
+    output: Option<OutputState>,
 }

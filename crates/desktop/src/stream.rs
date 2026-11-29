@@ -571,6 +571,9 @@ impl<'a> Streaming<'a> {
         if config.stream == Stream::Mic && self.mic_start.is_some() {
             return error(Code::Busy);
         }
+        if config.stream == Stream::Phone {
+            return error(Code::Unsupported);
+        }
         if let Err(code) = self.session.validate_start(config) {
             return error(code);
         }
@@ -663,27 +666,31 @@ impl<'a> Streaming<'a> {
         if stream == Stream::Mic && self.mic_start.is_some() {
             return Ok(Message::Error { code: Code::Busy });
         }
-        if self.session.running[stream.index()].is_some() {
+        if self.session.running[stream.index()].is_some_and(|running| running.stream == stream) {
             match stream {
                 Stream::Mic => info!("microphone off"),
-                Stream::Playback => info!("listening stopped"),
+                Stream::Playback | Stream::Phone => info!("listening stopped"),
             }
         }
         self.session.stop(stream);
-        if stream == Stream::Mic {
-            retire(self.voice.take());
-            self.receiver = None;
-            self.mic.clear();
-            self.ports.reset.store(true, Ordering::Release);
-        } else {
-            if self.ports.capture.is_some()
-                && let Err(error) = capture_active(self.ports, false).await
-            {
-                warning!("capture deactivation failed: {error}");
+        match stream {
+            Stream::Mic => {
+                retire(self.voice.take());
+                self.receiver = None;
+                self.mic.clear();
+                self.ports.reset.store(true, Ordering::Release);
             }
-            self.encoder = None;
-            self.captured_frames = 0;
-            self.drain_capture();
+            Stream::Playback => {
+                if self.ports.capture.is_some()
+                    && let Err(error) = capture_active(self.ports, false).await
+                {
+                    warning!("capture deactivation failed: {error}");
+                }
+                self.encoder = None;
+                self.captured_frames = 0;
+                self.drain_capture();
+            }
+            Stream::Phone => (),
         }
         Ok(self.status())
     }

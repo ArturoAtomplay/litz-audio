@@ -69,7 +69,7 @@ class NearbyDiscoveryTest {
     @Test
     fun a_computer_on_another_protocol_version_is_shown_as_needing_an_update() {
         discovery.start()
-        val later = info().apply { setAttribute("v", "2") }
+        val later = info().apply { setAttribute("v", "3") }
         listener().onServiceFound(later)
         drain()
         resolver(later).onServiceResolved(later)
