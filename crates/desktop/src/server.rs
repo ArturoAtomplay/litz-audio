@@ -76,6 +76,8 @@ pub struct Ports {
     /// The output Litz muted while listening, saved so a later litzd can
     /// unmute it if this one dies first.
     pub held_output: Option<String>,
+    /// Offers the computer's media player to a phone that listens to it.
+    pub media_controls: bool,
     pub commands: crate::audio::CommandSender,
     pub command_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -697,6 +699,7 @@ mod tests {
             revision: 0,
             voice: VoiceSettings::default(),
             held_output: None,
+            media_controls: false,
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         })

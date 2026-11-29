@@ -461,6 +461,7 @@ fn serve_connected(
         revision: saved.revision,
         voice: saved.voice,
         held_output: None,
+        media_controls: true,
         commands: super::CommandSender::Pulse(CommandSender {
             queue,
             wake: commands_wake,

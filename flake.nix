@@ -101,6 +101,7 @@
             pkgs.rustfmt
             pkgs.clippy
             pkgs.cargo-deny
+            pkgs.dbus
             pkgs.pipewire
             pkgs.wireplumber
             pkgs.pulseaudio

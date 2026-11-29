@@ -5,6 +5,7 @@ mod devices;
 mod discovery;
 mod identity;
 mod log;
+mod media;
 mod pairing;
 mod platform;
 mod server;

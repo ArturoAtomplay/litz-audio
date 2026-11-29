@@ -400,6 +400,7 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
             revision: saved.revision,
             voice: saved.voice,
             held_output: None,
+            media_controls: true,
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         },

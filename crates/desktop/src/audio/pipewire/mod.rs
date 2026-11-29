@@ -111,6 +111,7 @@ fn serve(
         revision: saved.revision,
         voice: saved.voice,
         held_output: None,
+        media_controls: true,
         commands: crate::audio::CommandSender::PipeWire(commands),
         command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
     };

@@ -1,6 +1,7 @@
 use crate::audio::hold::{Hold, Muting, OutputMute};
 use crate::audio::voice::Worker;
 use crate::log::{info, warning};
+use crate::media::Media;
 use crate::pairing::Hub;
 use crate::server::{
     CaptureRoute, Pending, Ports, capture_active, desktop_routes, find_endpoint, hold,
@@ -175,6 +176,8 @@ struct Streaming<'a> {
     mute_output: bool,
     /// What the audio thread was last told to change on the listened output.
     hold: Option<Hold>,
+    /// The computer's media player, while the phone listens to the computer.
+    media: Option<Media>,
     advertised: DesktopRoutes,
     packet: [u8; MAX_DATAGRAM],
     sender: MediaSender,
@@ -227,6 +230,7 @@ impl<'a> Streaming<'a> {
             lost: false,
             mute_output: false,
             hold: None,
+            media: None,
             advertised,
             packet: [0; MAX_DATAGRAM],
             sender: MediaSender::default(),
@@ -267,6 +271,10 @@ impl<'a> Streaming<'a> {
                     if let Some(exit) = self.request(request?).await? {
                         return Ok(exit);
                     }
+                }
+                () = optional(self.media.as_mut().map(Media::changed)) => {
+                    let media = self.media.as_ref().and_then(Media::current);
+                    self.reply(0, Message::Media { media }).await?;
                 }
                 datagram = self.c.read_datagram() => self.datagram(&datagram?)?,
                 ready = wake.wait() => {
@@ -688,6 +696,15 @@ impl<'a> Streaming<'a> {
                 None => return Ok(None),
             },
             Message::MuteOutput { muted } => self.mute_output(muted),
+            Message::MediaControl { action } => match &self.media {
+                Some(media) if media.control(action).await => self.status(),
+                Some(_) => Message::Error {
+                    code: Code::Invalid,
+                },
+                None => Message::Error {
+                    code: Code::RouteConflict,
+                },
+            },
             _ => Message::Error {
                 code: Code::Unsupported,
             },
@@ -779,6 +796,9 @@ impl<'a> Streaming<'a> {
         self.encoder = Some(encoder);
         self.captured_frames = 0;
         self.session.start(config).map_err(|_| "start")?;
+        if self.ports.media_controls {
+            self.media = Some(Media::start());
+        }
         let output = self.describe();
         if self.ports.capture.is_some() {
             info!("listening to {output}");
@@ -819,6 +839,7 @@ impl<'a> Streaming<'a> {
                 }
                 self.encoder = None;
                 self.mute_output = false;
+                self.media = None;
                 self.captured_frames = 0;
                 self.drain_capture();
             }
@@ -1158,6 +1179,7 @@ mod tests {
             revision: 0,
             voice: VoiceSettings::default(),
             held_output: None,
+            media_controls: false,
             commands,
             command_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         })
