@@ -80,11 +80,11 @@ JNA; libc++ adds the LLVM exception.
 
 UniFFI — https://github.com/mozilla/uniffi-rs
 -----------------------------------------------
-The Android app's native library includes uniffi 0.32.2, uniffi_core and
+The Android app's native library includes uniffi 0.33.0, uniffi_core and
 uniffi_pipeline, and its Kotlin bindings are generated from UniFFI's
 templates. They are licensed under the Mozilla Public License 2.0
 (https://mozilla.org/MPL/2.0/); their source code is available at
-https://github.com/mozilla/uniffi-rs/tree/v0.32.2 and on crates.io.
+https://github.com/mozilla/uniffi-rs/tree/v0.33.0 and on crates.io.
 
 JNA (Java Native Access) — https://github.com/java-native-access/jna
 ----------------------------------------------------------------------

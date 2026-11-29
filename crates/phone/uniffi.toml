@@ -2,3 +2,4 @@
 package_name = "audio.litz.native"
 android = true
 generate_immutable_records = true
+java_8_compatible = true
