@@ -4,8 +4,8 @@ use crate::failure::{Failure, cause};
 use litz_core::media::codec::Encoder;
 use litz_core::media::receiver::Receiver;
 use litz_core::protocol::{
-    Code, Config, DesktopRoutes, FRAME, MAX_DATAGRAM, Message, Record, Route, Stream,
-    VoiceSettings, close,
+    Code, Config, DesktopRoutes, FRAME, MAX_DATAGRAM, MediaAction, MediaState, Message, Record,
+    Route, Stream, VoiceSettings, close,
 };
 use litz_core::transport::{self, Control, MediaSender, Result};
 use std::net::SocketAddr;
@@ -14,14 +14,44 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+/// Which way listening carries audio, if any. One type, so the phone never
+/// asks for both directions at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Enum)]
+pub enum Listen {
+    #[default]
+    Off,
+    /// The phone plays the computer's output.
+    Computer,
+    /// The computer plays the phone's own playback.
+    Phone,
+}
+
+impl Listen {
+    /// The session stream that carries it.
+    fn stream(self) -> Option<Stream> {
+        match self {
+            Self::Off => None,
+            Self::Computer => Some(Stream::Playback),
+            Self::Phone => Some(Stream::Phone),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct Settings {
     #[uniffi(default)]
     pub mic: bool,
-    #[uniffi(default)]
-    pub playback: bool,
+    pub listen: Listen,
     #[uniffi(default)]
     pub muted: bool,
+    /// Mutes the computer while the phone listens to it; Litz unmutes it
+    /// when listening ends.
+    #[uniffi(default)]
+    pub mute_computer: bool,
+    /// Keeps the phone silent while the computer plays its sound. The app's
+    /// capture applies it; the engine only carries it.
+    #[uniffi(default)]
+    pub mute_phone: bool,
     #[uniffi(default = 1.0)]
     pub playback_gain: f32,
     #[uniffi(default)]
@@ -43,8 +73,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mic: false,
-            playback: false,
+            listen: Listen::Off,
             muted: false,
+            mute_computer: false,
+            mute_phone: false,
             playback_gain: 1.0,
             input: 0,
             source: 0,
@@ -68,7 +100,7 @@ pub fn is_capture_source(source: i32) -> bool {
 #[uniffi::export]
 pub fn changes_audio_path(current: Settings, next: Settings) -> bool {
     current.mic != next.mic
-        || current.playback != next.playback
+        || current.listen != next.listen
         || current.source != next.source
         || current.input != next.input
         || current.output != next.output
@@ -86,6 +118,11 @@ impl Settings {
             return Err("invalid gain/device".into());
         }
         Ok(())
+    }
+
+    /// The phone's speaker or headset plays the computer.
+    fn plays(&self) -> bool {
+        self.listen == Listen::Computer
     }
 }
 fn capture_source(settings: &Settings) -> i32 {
@@ -118,9 +155,9 @@ fn stream_restarts(old: &Settings, desired: &Settings, missing_codec: [bool; 2])
                 || old.input != desired.input
                 || source_changed
                 || missing_codec[0]),
-        desired.playback
-            && (old.playback != desired.playback
-                || old.output != desired.output
+        desired.listen != Listen::Off
+            && (old.listen != desired.listen
+                || (desired.plays() && old.output != desired.output)
                 || missing_codec[1]),
     ]
 }
@@ -128,15 +165,15 @@ fn can_reuse_audio(
     old: &Settings,
     desired: &Settings,
     encoder_present: bool,
-    receiver_present: bool,
+    listening_present: bool,
 ) -> bool {
     old.mic == desired.mic
-        && old.playback == desired.playback
+        && old.listen == desired.listen
         && (!old.mic || capture_source(old) == capture_source(desired))
         && old.input == desired.input
         && old.output == desired.output
         && (!desired.mic || desired.muted || encoder_present || old.muted)
-        && (!desired.playback || receiver_present)
+        && (desired.listen == Listen::Off || listening_present)
 }
 enum Command {
     Status,
@@ -153,6 +190,9 @@ enum Command {
     Voice {
         expected_revision: u64,
         voice: VoiceSettings,
+    },
+    MediaControl {
+        action: MediaAction,
     },
     Set {
         settings: Settings,
@@ -193,6 +233,8 @@ pub struct Status {
     pub ownership_generation: Option<u64>,
     pub owned: bool,
     pub desktop_routes: Option<DesktopRoutes>,
+    /// The computer's media player, while the phone listens to the computer.
+    pub media: Option<MediaState>,
     pub error: Option<Failure>,
     pub audio: Option<AudioInfo>,
     pub callback_frames: Option<u64>,
@@ -256,6 +298,45 @@ impl Published {
     }
 }
 
+/// The phone's own playback, captured by the app, on its way to the
+/// computer. The app's capture thread writes; the engine reads.
+struct Feed {
+    producer: Mutex<rtrb::Producer<f32>>,
+    consumer: Mutex<rtrb::Consumer<f32>>,
+    ready: tokio::sync::Notify,
+}
+
+/// Interleaved stereo samples the feed holds: 200 ms.
+const FEED_SAMPLES: usize = litz_core::pcm::RATE as usize * 2 / 5;
+
+impl Default for Feed {
+    fn default() -> Self {
+        let (producer, consumer) = rtrb::RingBuffer::new(FEED_SAMPLES);
+        Self {
+            producer: Mutex::new(producer),
+            consumer: Mutex::new(consumer),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl Feed {
+    fn clear(&self) {
+        let mut consumer = self.consumer.lock().unwrap();
+        let queued = consumer.slots();
+        if let Ok(chunk) = consumer.read_chunk(queued) {
+            chunk.commit_all();
+        }
+    }
+}
+
+/// What every connection shares with the app's threads.
+#[derive(Clone, Default)]
+struct Shared {
+    rms: Arc<AtomicU32>,
+    feed: Arc<Feed>,
+}
+
 #[derive(uniffi::Object)]
 pub struct Engine {
     tx: Option<tokio::sync::mpsc::Sender<Request>>,
@@ -263,6 +344,7 @@ pub struct Engine {
     cancel: Arc<tokio::sync::Notify>,
     cancelled: Arc<AtomicBool>,
     published: Arc<Published>,
+    feed: Arc<Feed>,
 }
 #[uniffi::export]
 impl Engine {
@@ -353,6 +435,29 @@ impl Engine {
         })
     }
 
+    pub fn media_control(&self, action: MediaAction) -> std::result::Result<StatusUpdate, Failure> {
+        self.request(Command::MediaControl { action })
+    }
+
+    /// Queues the phone's own playback, 16-bit little-endian stereo at 48 kHz,
+    /// while listening sends it to the computer. What does not fit is dropped;
+    /// called from the app's capture thread, it never waits for the engine.
+    pub fn phone_audio(&self, pcm: Vec<u8>) {
+        {
+            let mut producer = self.feed.producer.lock().unwrap();
+            let samples = pcm.as_chunks::<2>().0;
+            let count = samples.len().min(producer.slots()) / 2 * 2;
+            if let Ok(chunk) = producer.write_chunk_uninit(count) {
+                chunk.fill_from_iter(
+                    samples
+                        .iter()
+                        .map(|sample| f32::from(i16::from_le_bytes(*sample)) / 32768.0),
+                );
+            }
+        }
+        self.feed.ready.notify_one();
+    }
+
     pub fn set(&self, settings: Settings) -> std::result::Result<StatusUpdate, Failure> {
         self.request(Command::Set { settings })
     }
@@ -375,13 +480,19 @@ impl Engine {
         let worker_cancelled = cancelled.clone();
         let published = Arc::new(Published::default());
         let worker_published = published.clone();
+        let feed = Arc::new(Feed::default());
+        let shared = Shared {
+            rms: published.level.clone(),
+            feed: feed.clone(),
+        };
         let worker = std::thread::Builder::new()
             .name("litz-engine".into())
             .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 crate::platform::raise_thread_priority();
+                let supervisor = Supervisor::new(identity, shared);
                 runtime.block_on(Box::pin(run(
-                    identity,
+                    supervisor,
                     rx,
                     stopped,
                     worker_cancelled,
@@ -395,6 +506,7 @@ impl Engine {
             cancel,
             cancelled,
             published,
+            feed,
         })
     }
     fn request(&self, command: Command) -> std::result::Result<StatusUpdate, Failure> {
@@ -436,9 +548,28 @@ struct Media {
     capture_block: Option<crate::audio::Captured>,
     capture_offset: usize,
     microphone_level: GainLimiter,
+    feed: Arc<Feed>,
+    sending: Option<Sending>,
+}
+/// The phone's own playback on its way to the computer.
+struct Sending {
+    encoder: Encoder,
+    outbox: Outbox,
+    frame: [f32; FRAME * 2],
+    len: usize,
+}
+impl Sending {
+    fn new(encoder: Encoder) -> Self {
+        Self {
+            encoder,
+            outbox: Outbox::new(),
+            frame: [0.0; FRAME * 2],
+            len: 0,
+        }
+    }
 }
 impl Media {
-    fn new(connection: quinn::Connection, rms: Arc<AtomicU32>) -> Self {
+    fn new(connection: quinn::Connection, shared: Shared) -> Self {
         Self {
             connection,
             audio: None,
@@ -447,17 +578,37 @@ impl Media {
             outbox: Outbox::new(),
             settings: Settings::default(),
             captured: [0.0; FRAME],
-            rms,
+            rms: shared.rms,
             last_capture_at: Instant::now(),
             captured_len: 0,
             capture_block: None,
             capture_offset: 0,
             microphone_level: GainLimiter::new(1.0),
+            feed: shared.feed,
+            sending: None,
         }
+    }
+    /// Plays the computer, or sends the phone's playback from what the app
+    /// captures next, as the started `config` says.
+    fn begin_listening(&mut self, config: Config) -> Result<()> {
+        match config.stream {
+            Stream::Playback => self.listen(Some(config)),
+            Stream::Phone => {
+                self.feed.clear();
+                self.sending = Some(Sending::new(Encoder::try_new(config)?));
+                Ok(())
+            }
+            Stream::Mic => Err("the microphone is not a listening stream".into()),
+        }
+    }
+    fn end_listening(&mut self) -> Result<()> {
+        self.sending = None;
+        self.listen(None)
     }
     fn clear(&mut self) {
         self.audio.take();
         self.listening = None;
+        self.sending = None;
         self.encoder = None;
         self.captured_len = 0;
         self.rms.store(0, Ordering::Relaxed);
@@ -488,7 +639,47 @@ impl Media {
                 ready?;
                 self.handoffs().await?;
             }
+            () = self.feed.ready.notified(), if self.sending.is_some() => {
+                self.send_phone().await?;
+            }
         }
+        Ok(())
+    }
+    /// Encodes and sends whole frames of the phone's playback. Cancellation
+    /// keeps both the partial frame and the pending packet.
+    async fn send_phone(&mut self) -> Result<()> {
+        let Some(sending) = &mut self.sending else {
+            return Ok(());
+        };
+        for _ in 0..32 {
+            sending.outbox.flush(&self.connection).await?;
+            {
+                let mut consumer = self.feed.consumer.lock().unwrap();
+                let take = (sending.frame.len() - sending.len).min(consumer.slots());
+                if let Ok(queued) = consumer.read_chunk(take) {
+                    let (first, second) = queued.as_slices();
+                    let target = &mut sending.frame[sending.len..sending.len + take];
+                    target[..first.len()].copy_from_slice(first);
+                    target[first.len()..].copy_from_slice(second);
+                    queued.commit_all();
+                    sending.len += take;
+                }
+            }
+            if sending.len < sending.frame.len() {
+                return Ok(());
+            }
+            sending.len = 0;
+            let limit = self.connection.max_datagram_size().unwrap_or(0);
+            let len = sending
+                .encoder
+                .encode(&sending.frame, &mut sending.outbox.packet, limit)?;
+            sending.outbox.pending = Some(len);
+            sending
+                .encoder
+                .adapt(sending.outbox.flush(&self.connection).await?)?;
+        }
+        // More is queued than one turn sends; the next turn picks it up.
+        self.feed.ready.notify_one();
         Ok(())
     }
     async fn handoffs(&mut self) -> Result<()> {
@@ -601,9 +792,6 @@ fn sanitize(sample: f32) -> f32 {
         0.0
     }
 }
-/// The stream the phone runs in each session slot.
-const STREAMS: [Stream; 2] = [Stream::Mic, Stream::Playback];
-
 /// How often a phone that does not own the audio asks who does.
 const OBSERVE_PERIOD: Duration = Duration::from_secs(1);
 
@@ -624,6 +812,8 @@ struct Connected {
     generation: u64,
     owned: bool,
     capture_lost: bool,
+    /// The computer's media player, as it last pushed it.
+    player: Option<MediaState>,
 }
 type Handoff = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Box<Connected>>>>>;
 impl Drop for Connected {
@@ -656,7 +846,7 @@ impl Connected {
     }
     async fn stop_listening(&mut self) -> Result<()> {
         let mut remaining = self.media.settings.clone();
-        remaining.playback = false;
+        remaining.listen = Listen::Off;
         self.apply(&remaining).await?;
         self.direction_errors[1] = Some(Failure::ComputerRefused {
             reason: Code::RouteConflict,
@@ -675,6 +865,7 @@ impl Connected {
             Message::Error {
                 code: Code::RouteConflict,
             } => self.capture_lost = true,
+            Message::Media { media } => self.player = media,
             _ => return Err(Failure::UnexpectedReply.into()),
         }
         Ok(())
@@ -746,14 +937,14 @@ impl Connected {
         if expected_revision != self.revision {
             return Ok(Some(Failure::OutputsChanged));
         }
-        if self.running[1].is_some() {
+        if let Some(running) = self.running[1] {
             let _ = self
                 .rpc(Message::Stop {
-                    stream: Stream::Playback,
+                    stream: running.stream,
                 })
                 .await?;
         }
-        self.media.listen(None)?;
+        self.media.end_listening()?;
         let response = self
             .rpc(Message::ApplySettings {
                 expected_revision,
@@ -770,12 +961,12 @@ impl Connected {
             && old.output == desired.output;
         if can_preserve_audio {
             self.media.settings = desired.clone();
-            self.media.settings.playback = false;
-            if desired.playback {
-                match self.start_stream(Stream::Playback).await? {
+            self.media.settings.listen = Listen::Off;
+            if let Some(stream) = desired.listen.stream() {
+                match self.start_stream(stream).await? {
                     Ok(config) => {
-                        self.media.listen(Some(config))?;
-                        self.media.settings.playback = true;
+                        self.media.begin_listening(config)?;
+                        self.media.settings.listen = desired.listen;
                         self.direction_errors[1] = None;
                     }
                     Err(code) => {
@@ -784,51 +975,36 @@ impl Connected {
                 }
             }
         } else {
-            self.media.settings.playback = false;
+            self.media.settings.listen = Listen::Off;
             self.apply(desired).await?;
         }
-        Ok(match response {
-            Message::Status { .. } => None,
-            Message::Error { code } => Some(Failure::ComputerRefused { reason: code }),
-            _ => Some(Failure::UnexpectedReply),
-        })
+        Ok(refusal(response))
     }
-    async fn voice(
-        &mut self,
-        expected_revision: u64,
-        voice: litz_core::protocol::VoiceSettings,
-    ) -> Result<Option<Failure>> {
+    /// Applies a computer-wide setting, holding the audio only while needed.
+    async fn configure(&mut self, message: Message) -> Result<Option<Failure>> {
         self.acquire(None).await?;
-        let response = self
-            .rpc(Message::ApplyVoice {
-                expected_revision,
-                voice,
-            })
-            .await?;
+        let response = self.rpc(message).await?;
         self.refresh_routes().await?;
-        if !self.media.settings.playback && !self.media.settings.mic {
+        if self.media.settings.listen == Listen::Off && !self.media.settings.mic {
             self.release().await?;
         }
-        Ok(match response {
-            Message::Status { .. } => None,
-            Message::Error { code } => Some(Failure::ComputerRefused { reason: code }),
-            _ => Some(Failure::UnexpectedReply),
-        })
+        Ok(refusal(response))
     }
     async fn stop_streams(&mut self) -> Result<()> {
         self.media.clear(); // immediate local mute before any reliable RPC
-        for stream in STREAMS {
-            if self.running[stream.index()].is_some()
-                && !matches!(
-                    self.rpc(Message::Stop { stream }).await?,
-                    Message::Status { .. }
-                )
-            {
+        for running in self.running.into_iter().flatten() {
+            if !matches!(
+                self.rpc(Message::Stop {
+                    stream: running.stream
+                })
+                .await?,
+                Message::Status { .. }
+            ) {
                 return Err(Failure::UnexpectedReply.into());
             }
         }
         self.media.settings.mic = false;
-        self.media.settings.playback = false;
+        self.media.settings.listen = Listen::Off;
         Ok(())
     }
     async fn release(&mut self) -> Result<()> {
@@ -861,10 +1037,33 @@ impl Connected {
         Ok(())
     }
     async fn apply(&mut self, desired: &Settings) -> Result<()> {
-        if !desired.mic && !desired.playback {
+        let mute_changed = self.media.settings.mute_computer != desired.mute_computer;
+        self.apply_audio(desired).await?;
+        // A listening start already asked; this covers a change while listening.
+        if mute_changed && self.running[1].is_some_and(|running| running.stream == Stream::Playback)
+        {
+            self.mute_computer(desired.mute_computer).await?;
+        }
+        Ok(())
+    }
+
+    /// Asks the computer to mute or unmute its output; a computer that
+    /// cannot keep listening while muted refuses, which changes nothing.
+    async fn mute_computer(&mut self, muted: bool) -> Result<()> {
+        self.rpc(Message::MuteOutput { muted }).await?;
+        Ok(())
+    }
+
+    async fn apply_audio(&mut self, desired: &Settings) -> Result<()> {
+        if !desired.mic && desired.listen == Listen::Off {
             return self.release().await;
         }
         self.acquire(desired.takeover).await?;
+        let listening_present = match desired.listen {
+            Listen::Off => true,
+            Listen::Computer => self.media.listening.is_some(),
+            Listen::Phone => self.media.sending.is_some(),
+        };
         let reusable = self
             .media
             .audio
@@ -874,7 +1073,7 @@ impl Connected {
                 &self.media.settings,
                 desired,
                 self.media.encoder.is_some(),
-                self.media.listening.is_some(),
+                listening_present,
             );
         if reusable {
             if desired.mic && self.media.settings.muted != desired.muted {
@@ -887,53 +1086,79 @@ impl Connected {
             self.media.settings = desired.clone();
             return Ok(());
         }
-        let wanted = [desired.mic && !desired.muted, desired.playback];
+        let wanted = [desired.mic && !desired.muted, desired.listen != Listen::Off];
         self.stop_restarted(desired, wanted).await?;
         self.media.settings = desired.clone();
         self.direction_errors = [None, None];
         if wanted == [false, false] {
             return Ok(());
         }
-        let (mut audio, mut enabled) = self.open_audio(desired, wanted)?;
-        self.run_streams(&mut enabled).await?;
-        if enabled != wanted {
-            drop(audio);
-            let [mic, playback] = enabled;
-            if !mic && !playback {
+        // Sending the phone's playback needs no device: the app captures it.
+        let device = [wanted[0], wanted[1] && desired.plays()];
+        if device == [false, false] {
+            let mut enabled = wanted;
+            self.run_streams(desired.listen, &mut enabled).await?;
+            if !enabled[1] {
                 return Err(Failure::Refused.into());
             }
+            return Ok(());
+        }
+        let (mut audio, opened) = self.open_audio(desired, device)?;
+        let mut enabled = [opened[0], wanted[1] && (opened[1] || !desired.plays())];
+        self.run_streams(desired.listen, &mut enabled).await?;
+        let needed = [enabled[0], enabled[1] && desired.plays()];
+        if needed != opened {
+            drop(audio);
+            if needed == [false, false] {
+                if !enabled[1] {
+                    return Err(Failure::Refused.into());
+                }
+                self.media.settings.mic = false;
+                return Ok(());
+            }
             let source = capture_source(desired);
-            audio = Audio::open(mic, playback, desired.input, desired.output, source)?;
+            audio = Audio::open(needed[0], needed[1], desired.input, desired.output, source)?;
         }
         audio.set_playback_gain(desired.playback_gain);
         audio.start()?;
         self.media.last_capture_at = Instant::now();
-        [self.media.settings.mic, self.media.settings.playback] = enabled;
+        self.media.settings.mic = enabled[0];
+        if !enabled[1] {
+            self.media.settings.listen = Listen::Off;
+        }
         self.media.audio = Some(audio);
         self.media.listen(self.media.listening)
     }
 
-    /// Stops the running streams `enabled` leaves out and starts the rest. A
-    /// stream the computer refuses is cleared from `enabled`.
-    async fn run_streams(&mut self, enabled: &mut [bool; 2]) -> Result<()> {
-        for stream in STREAMS {
-            if !enabled[stream.index()] && self.running[stream.index()].is_some() {
-                self.stop_stream(stream).await?;
+    /// Stops the running streams `enabled` leaves out, and the listening
+    /// direction `listen` does not want, then starts the rest. A stream the
+    /// computer refuses is cleared from `enabled`.
+    async fn run_streams(&mut self, listen: Listen, enabled: &mut [bool; 2]) -> Result<()> {
+        let streams = [Some(Stream::Mic), listen.stream()];
+        for (index, wanted) in streams.into_iter().enumerate() {
+            if let Some(running) = self.running[index]
+                && (!enabled[index] || Some(running.stream) != wanted)
+            {
+                self.stop_stream(running.stream).await?;
             }
         }
-        for stream in STREAMS {
-            if !enabled[stream.index()] || self.running[stream.index()].is_some() {
+        for (index, wanted) in streams.into_iter().enumerate() {
+            let Some(stream) = wanted else {
+                continue;
+            };
+            if !enabled[index] || self.running[index].is_some() {
                 continue;
             }
             match self.start_stream(stream).await? {
                 Ok(config) if stream == Stream::Mic => {
                     self.media.encoder = Some(Encoder::try_new(config)?);
                 }
-                Ok(config) => self.media.listening = Some(config),
+                // The receiver is installed once the device is open.
+                Ok(config) if stream == Stream::Playback => self.media.listening = Some(config),
+                Ok(config) => self.media.begin_listening(config)?,
                 Err(code) => {
-                    self.direction_errors[stream.index()] =
-                        Some(Failure::ComputerRefused { reason: code });
-                    enabled[stream.index()] = false;
+                    self.direction_errors[index] = Some(Failure::ComputerRefused { reason: code });
+                    enabled[index] = false;
                 }
             }
         }
@@ -945,7 +1170,9 @@ impl Connected {
     async fn stop_restarted(&mut self, desired: &Settings, wanted: [bool; 2]) -> Result<()> {
         let missing_codec = [
             self.running[0].is_some() && self.media.encoder.is_none(),
-            self.running[1].is_some() && self.media.listening.is_none(),
+            self.running[1].is_some()
+                && self.media.listening.is_none()
+                && self.media.sending.is_none(),
         ];
         let restarts = stream_restarts(&self.media.settings, desired, missing_codec);
         self.media.audio.take();
@@ -954,10 +1181,11 @@ impl Connected {
         self.media.captured_len = 0;
         self.media.microphone_level = GainLimiter::new(1.0);
         self.media.outbox.pending = None;
-        for stream in STREAMS {
-            let index = stream.index();
-            if self.running[index].is_some() && (!wanted[index] || restarts[index]) {
-                self.stop_stream(stream).await?;
+        for (index, running) in self.running.into_iter().enumerate() {
+            if let Some(running) = running
+                && (!wanted[index] || restarts[index])
+            {
+                self.stop_stream(running.stream).await?;
             }
         }
         Ok(())
@@ -1029,8 +1257,16 @@ impl Connected {
             .ok_or("epoch exhausted")?;
         self.epoch = epoch.get();
         let config = Config { stream, epoch };
+        if stream == Stream::Playback {
+            // The computer pushes its player from the start of listening on.
+            self.player = None;
+        }
         match self.rpc(Message::Start(config)).await? {
             Message::Status { running, .. } if running[stream.index()] == Some(config) => {
+                // Every listening start asks again, so a reconnection mutes too.
+                if stream == Stream::Playback && self.media.settings.mute_computer {
+                    self.mute_computer(true).await?;
+                }
                 Ok(Ok(config))
             }
             Message::Error { code } => Ok(Err(code)),
@@ -1047,13 +1283,23 @@ impl Connected {
         }
         match stream {
             Stream::Mic => self.media.encoder = None,
-            Stream::Playback | Stream::Phone => self.media.listening = None,
+            Stream::Playback => self.media.listening = None,
+            Stream::Phone => self.media.sending = None,
         }
         Ok(())
     }
 }
 
-async fn connect(identity: &Identity, rms: &Arc<AtomicU32>) -> Result<Box<Connected>> {
+/// What the computer's answer to a request means for the person.
+fn refusal(response: Message) -> Option<Failure> {
+    match response {
+        Message::Status { .. } => None,
+        Message::Error { code } => Some(Failure::ComputerRefused { reason: code }),
+        _ => Some(Failure::UnexpectedReply),
+    }
+}
+
+async fn connect(identity: &Identity, shared: &Shared) -> Result<Box<Connected>> {
     let bind = if identity.endpoint.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -1099,7 +1345,8 @@ async fn connect(identity: &Identity, rms: &Arc<AtomicU32>) -> Result<Box<Connec
         generation: 0,
         owned: false,
         capture_lost: false,
-        media: Box::new(Media::new(connection, rms.clone())),
+        player: None,
+        media: Box::new(Media::new(connection, shared.clone())),
     });
     match c.rpc(Message::GetState {}).await? {
         Message::Status { .. } => {}
@@ -1188,7 +1435,7 @@ enum Event {
 
 struct Supervisor {
     identity: Identity,
-    rms: Arc<AtomicU32>,
+    shared: Shared,
     desired: Settings,
     connected: Option<Box<Connected>>,
     handoff: Option<(std::net::SocketAddr, Handoff)>,
@@ -1202,10 +1449,10 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new(identity: Identity, rms: Arc<AtomicU32>) -> Self {
+    fn new(identity: Identity, shared: Shared) -> Self {
         Self {
             identity,
-            rms,
+            shared,
             desired: Settings::default(),
             connected: None,
             handoff: None,
@@ -1220,12 +1467,12 @@ impl Supervisor {
     }
 
     fn active(&self) -> bool {
-        self.desired.mic || self.desired.playback
+        self.desired.mic || self.desired.listen != Listen::Off
     }
 
     fn stop_wanting_audio(&mut self) {
         self.desired.mic = false;
-        self.desired.playback = false;
+        self.desired.listen = Listen::Off;
         self.handoff = None;
         self.retry = None;
         self.retry_auto_route = false;
@@ -1257,9 +1504,10 @@ impl Supervisor {
     fn status(&self) -> Status {
         let c = self.connected.as_deref();
         let audio = c.and_then(|c| c.media.audio.as_ref());
+        let sending = c.is_some_and(|c| c.media.sending.is_some());
         let state = if self.retry.is_some() {
             SessionState::Reconnecting
-        } else if audio.is_some() {
+        } else if audio.is_some() || sending {
             SessionState::Streaming
         } else if c.is_some() {
             SessionState::Authenticated
@@ -1267,9 +1515,10 @@ impl Supervisor {
             SessionState::Idle
         };
         let direction = |running: fn(&Media) -> bool, index: usize| Direction {
-            running: c.is_some_and(|c| running(&c.media) && c.media.audio.is_some()),
+            running: c.is_some_and(|c| running(&c.media)),
             error: c.and_then(|c| c.direction_errors[index].clone()),
         };
+        let listening_computer = c.is_some_and(|c| c.media.listening.is_some());
         Status {
             state,
             reconnect_allowed: self.recovery == Recovery::Automatic,
@@ -1278,19 +1527,25 @@ impl Supervisor {
             desktop: self.identity.endpoint,
             connected_endpoint: c.map(|c| c.media.connection.remote_address()),
             desired: self.desired.clone(),
-            microphone: direction(|media| media.encoder.is_some(), 0),
-            listening: direction(|media| media.listening.is_some(), 1),
+            microphone: direction(|media| media.encoder.is_some() && media.audio.is_some(), 0),
+            listening: direction(
+                |media| {
+                    (media.listening.is_some() && media.audio.is_some()) || media.sending.is_some()
+                },
+                1,
+            ),
             owner: c.and_then(|c| c.owner.clone()),
             ownership_generation: c.map(|c| c.generation),
             owned: c.is_some_and(|c| c.owned),
             desktop_routes: c.and_then(|c| c.desktop.clone()),
+            media: c
+                .filter(|_| listening_computer)
+                .and_then(|c| c.player.clone()),
             error: self.error.clone(),
             audio: audio.map(Audio::info),
             callback_frames: audio.map(Audio::callback_frames),
             rtt_ms: c.map(|c| c.media.connection.rtt().as_secs_f64() * 1000.0),
-            listening_stats: audio
-                .filter(|_| c.is_some_and(|c| c.media.listening.is_some()))
-                .map(Audio::listening),
+            listening_stats: audio.filter(|_| listening_computer).map(Audio::listening),
             transport_drops: c.map(|c| c.media.outbox.dropped),
         }
     }
@@ -1362,7 +1617,7 @@ impl Supervisor {
                 self.error = None;
                 self.recovery = Recovery::Automatic;
                 if self.connected.is_none() {
-                    match connect(&self.identity, &self.rms).await {
+                    match connect(&self.identity, &self.shared).await {
                         Ok(c) => self.connected(c),
                         Err(e) => {
                             self.recovery = Recovery::after(e.as_ref(), false);
@@ -1393,11 +1648,14 @@ impl Supervisor {
                 expected_revision,
                 voice,
             } => {
-                let result = match self.connected.as_mut() {
-                    Some(c) => c.voice(expected_revision, voice).await,
-                    None => Err(Failure::NotConnected.into()),
-                };
-                self.settle(result);
+                self.configure(Message::ApplyVoice {
+                    expected_revision,
+                    voice,
+                })
+                .await;
+            }
+            Command::MediaControl { action } => {
+                self.ask(Message::MediaControl { action }).await;
             }
             Command::Stop => {
                 self.stop_wanting_audio();
@@ -1432,15 +1690,32 @@ impl Supervisor {
             .as_ref()
             .is_some_and(|c| c.media.connection.remote_address() != endpoint);
         if elsewhere {
-            let (candidate, rms) = (self.identity.clone(), self.rms.clone());
+            let (candidate, shared) = (self.identity.clone(), self.shared.clone());
             self.handoff = Some((
                 endpoint,
-                Box::pin(async move { connect(&candidate, &rms).await }),
+                Box::pin(async move { connect(&candidate, &shared).await }),
             ));
         } else if self.active() && self.connected.is_none() {
             self.attempt = 0;
             self.retry = Some(tokio::time::Instant::now());
         }
+    }
+
+    async fn configure(&mut self, message: Message) {
+        let result = match self.connected.as_mut() {
+            Some(c) => c.configure(message).await,
+            None => Err(Failure::NotConnected.into()),
+        };
+        self.settle(result);
+    }
+
+    /// Sends a request about what the phone is already listening to.
+    async fn ask(&mut self, message: Message) {
+        let result = match self.connected.as_mut() {
+            Some(c) => c.rpc(message).await.map(refusal),
+            None => Err(Failure::NotConnected.into()),
+        };
+        self.settle(result);
     }
 
     fn settle(&mut self, result: Result<Option<Failure>>) {
@@ -1512,7 +1787,7 @@ impl Supervisor {
             self.connected = None;
         }
         if self.connected.is_none() {
-            self.connected = Some(connect(&self.identity, &self.rms).await?);
+            self.connected = Some(connect(&self.identity, &self.shared).await?);
         }
         if let Some(c) = self.connected.as_mut() {
             c.apply(&self.desired).await?;
@@ -1583,7 +1858,7 @@ impl Supervisor {
             self.recovery = Recovery::PairAgain;
         }
         if close_code == Some(close::MOVED)
-            && let Ok(observer) = connect(&self.identity, &self.rms).await
+            && let Ok(observer) = connect(&self.identity, &self.shared).await
         {
             self.connected = Some(observer);
             self.error = None;
@@ -1616,7 +1891,7 @@ impl Supervisor {
             self.desired.mic = false;
         }
         if output && self.desired.output != 0 {
-            self.desired.playback = false;
+            self.desired.listen = Listen::Off;
         }
         match c.apply(&self.desired).await {
             Ok(()) => {
@@ -1630,7 +1905,7 @@ impl Supervisor {
             }
             Err(e) => {
                 self.retry_auto_route = (input && self.desired.mic && self.desired.input == 0)
-                    || (output && self.desired.playback && self.desired.output == 0);
+                    || (output && self.desired.plays() && self.desired.output == 0);
                 let retry_auto_route = self.retry_auto_route;
                 self.lost(&e, retry_auto_route);
             }
@@ -1639,7 +1914,7 @@ impl Supervisor {
 
     async fn reconnect(&mut self, cancel: &tokio::sync::Notify) {
         let attempt = async {
-            let mut c = connect(&self.identity, &self.rms).await?;
+            let mut c = connect(&self.identity, &self.shared).await?;
             c.apply(&self.desired).await?;
             Ok::<_, transport::Error>(c)
         };
@@ -1672,13 +1947,12 @@ impl Supervisor {
 }
 
 async fn run(
-    identity: Identity,
+    mut supervisor: Supervisor,
     mut requests: tokio::sync::mpsc::Receiver<Request>,
     cancel: Arc<tokio::sync::Notify>,
     cancelled: Arc<AtomicBool>,
     published: &Published,
 ) {
-    let mut supervisor = Supervisor::new(identity, published.level.clone());
     let mut observe = tokio::time::interval(OBSERVE_PERIOD);
     observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     published.offer(supervisor.status());
@@ -1799,8 +2073,8 @@ mod tests {
     #[tokio::test]
     async fn an_idle_connection_keeps_its_route_until_the_new_one_answers() -> Result<()> {
         let (identity, [wifi, usb]) = computer()?;
-        let mut supervisor = Supervisor::new(identity, Arc::default());
-        let first = connect(&supervisor.identity, &supervisor.rms).await?;
+        let mut supervisor = Supervisor::new(identity, Shared::default());
+        let first = connect(&supervisor.identity, &supervisor.shared).await?;
         supervisor.connected(first);
         supervisor.address(usb);
         assert_eq!(remote(&supervisor), Some(wifi));
@@ -1820,7 +2094,7 @@ mod tests {
     #[tokio::test]
     async fn a_capture_lost_during_a_request_is_not_a_protocol_error() -> Result<()> {
         let (identity, _) = computer()?;
-        let mut connected = connect(&identity, &Arc::default()).await?;
+        let mut connected = connect(&identity, &Shared::default()).await?;
         let reply = connected
             .rpc(Message::Stop {
                 stream: Stream::Playback,
@@ -1834,7 +2108,7 @@ mod tests {
     #[tokio::test]
     async fn a_reply_after_its_deadline_breaks_neither_the_next_request_nor_events() -> Result<()> {
         let (identity, _) = computer()?;
-        let mut connected = connect(&identity, &Arc::default()).await?;
+        let mut connected = connect(&identity, &Shared::default()).await?;
         let slow = Message::Capabilities { desktop: None };
         let short = Duration::from_millis(10);
         assert!(connected.rpc_within(slow.clone(), short).await.is_err());
@@ -1852,7 +2126,7 @@ mod tests {
     #[tokio::test]
     async fn an_interrupted_event_leaves_no_reply_unread() -> Result<()> {
         let (identity, _) = computer()?;
-        let mut connected = connect(&identity, &Arc::default()).await?;
+        let mut connected = connect(&identity, &Shared::default()).await?;
         connected
             .rpc(Message::Stop {
                 stream: Stream::Playback,
@@ -1868,7 +2142,7 @@ mod tests {
     fn unmute_reuses_duplex_audio_without_a_microphone_encoder() {
         let muted = Settings {
             mic: true,
-            playback: true,
+            listen: Listen::Computer,
             muted: true,
             ..Settings::default()
         };
@@ -1885,7 +2159,7 @@ mod tests {
     #[test]
     fn changing_one_direction_keeps_the_other_wire_stream() {
         let listening = Settings {
-            playback: true,
+            listen: Listen::Computer,
             raw_supported: true,
             ..Settings::default()
         };
@@ -1942,7 +2216,7 @@ mod tests {
         };
         assert_eq!(capture_source(&selected), 5);
         let listening = Settings {
-            playback: true,
+            listen: Listen::Computer,
             ..selected.clone()
         };
         assert_eq!(capture_source(&listening), 5);
@@ -1958,7 +2232,7 @@ mod tests {
     fn every_stream_the_engine_restarts_counts_as_an_audio_path_change() {
         let base = Settings {
             mic: true,
-            playback: true,
+            listen: Listen::Computer,
             ..Settings::default()
         };
         let changes = [
@@ -1967,7 +2241,7 @@ mod tests {
                 ..base.clone()
             },
             Settings {
-                playback: false,
+                listen: Listen::Off,
                 ..base.clone()
             },
             Settings {
@@ -2013,7 +2287,7 @@ mod tests {
         let (_, requests) = tokio::sync::mpsc::channel(2);
         let published = Published::default();
         let future = run(
-            identity,
+            Supervisor::new(identity, Shared::default()),
             requests,
             Arc::new(tokio::sync::Notify::new()),
             Arc::new(AtomicBool::new(false)),
@@ -2052,20 +2326,139 @@ mod tests {
         assert!(blocked.join().unwrap().is_err());
     }
 
+    /// A computer that grants the audio, starts every stream it is asked to
+    /// and hands each datagram it receives to the test.
+    fn granting_computer() -> Result<(Identity, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<Message>)> {
+        let desktop = rcgen::generate_simple_self_signed(vec!["litz.local".into()])?;
+        let phone = rcgen::generate_simple_self_signed(vec!["litz.local".into()])?;
+        let (bound, address) = mpsc::channel();
+        let (datagrams, received) = mpsc::channel();
+        let (asked, requests) = mpsc::channel();
+        let (cert, key) = (
+            desktop.cert.der().to_vec(),
+            desktop.signing_key.serialize_der(),
+        );
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let server = transport::server_endpoint(
+                    transport::server(cert, key).unwrap(),
+                    SocketAddr::from(([127, 0, 0, 1], 0)),
+                )
+                .unwrap();
+                bound.send(server.local_addr().unwrap()).unwrap();
+                let connection = server.accept().await.unwrap().await.unwrap();
+                let mut control = Control::new(connection.accept_bi().await.unwrap());
+                let mut running = [None; 2];
+                loop {
+                    tokio::select! {
+                        request = control.read() => {
+                            let Ok(request) = request else { return };
+                            let _ = asked.send(request.message.clone());
+                            let reply = match request.message {
+                                Message::Acquire { .. } | Message::Release {} => Message::Ownership {
+                                    generation: 1,
+                                    owner: None,
+                                    owned: matches!(request.message, Message::Acquire { .. }),
+                                },
+                                Message::Capabilities { .. } => Message::Capabilities { desktop: None },
+                                Message::Start(config) => {
+                                    running[config.index()] = Some(config);
+                                    Message::Status { revision: 0, running }
+                                }
+                                Message::Stop { stream } => {
+                                    running[stream.index()] = None;
+                                    Message::Status { revision: 0, running }
+                                }
+                                _ => Message::Status { revision: 0, running },
+                            };
+                            control.write(&Record::new(request.request_id, reply)).await.unwrap();
+                        }
+                        datagram = connection.read_datagram() => {
+                            let Ok(datagram) = datagram else { return };
+                            let _ = datagrams.send(datagram.to_vec());
+                        }
+                    }
+                }
+            });
+        });
+        let identity = Identity {
+            desktop: desktop.cert.der().to_vec(),
+            certificate: phone.cert.der().to_vec(),
+            private_key: phone.signing_key.serialize_der(),
+            endpoint: address.recv()?,
+        };
+        Ok((identity, received, requests))
+    }
+
+    #[tokio::test]
+    async fn every_listening_start_mutes_the_computer_when_the_person_asked() -> Result<()> {
+        let (identity, _, requests) = granting_computer()?;
+        let mut connected = connect(&identity, &Shared::default()).await?;
+        connected.acquire(None).await?;
+        let asked_to_mute = || {
+            std::iter::from_fn(|| requests.recv_timeout(Duration::from_millis(200)).ok())
+                .any(|message| matches!(message, Message::MuteOutput { muted: true }))
+        };
+        assert!(connected.start_stream(Stream::Playback).await?.is_ok());
+        assert!(!asked_to_mute(), "the option is off");
+        connected.media.settings.mute_computer = true;
+        assert!(connected.start_stream(Stream::Playback).await?.is_ok());
+        assert!(asked_to_mute(), "a listening start with the option on");
+        Ok(())
+    }
+
+    #[test]
+    fn the_phones_playback_reaches_the_computer_without_opening_a_device() -> Result<()> {
+        let (identity, datagrams, _) = granting_computer()?;
+        let engine = Engine::new(identity).map_err(|e| format!("{e:?}"))?;
+        let settings = Settings {
+            listen: Listen::Phone,
+            reconnect: false,
+            ..Settings::default()
+        };
+        let status = engine.set(settings).map_err(|e| format!("{e:?}"))?.status;
+        assert!(status.listening.running, "{status:?}");
+        assert_eq!(status.state, SessionState::Streaming);
+        assert!(status.audio.is_none(), "sending needs no phone device");
+        let tone: Vec<u8> = (0..FRAME * 4)
+            .flat_map(|i| {
+                let sample = (8000.0 * (i as f32 * 0.05).sin()) as i16;
+                [sample.to_le_bytes(), sample.to_le_bytes()].concat()
+            })
+            .collect();
+        engine.phone_audio(tone);
+        let packet = datagrams.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(&packet[2..4], &3u16.to_be_bytes(), "a Phone stream packet");
+        let status = engine.stop().map_err(|e| format!("{e:?}"))?.status;
+        assert!(!status.listening.running);
+        std::thread::sleep(Duration::from_millis(100));
+        while datagrams.try_recv().is_ok() {}
+        engine.phone_audio(vec![0; FRAME * 4]);
+        assert!(
+            datagrams.recv_timeout(Duration::from_millis(300)).is_err(),
+            "nothing is sent once listening stops"
+        );
+        Ok(())
+    }
+
     #[test]
     fn offline_start_stop_and_close_do_not_panic() {
         let mut identity = crate::identity::create_identity().unwrap();
         identity.desktop = identity.certificate.clone();
         identity.endpoint = "127.0.0.1:9".parse().unwrap();
         let engine = Engine::new(identity).unwrap();
-        for (mic, playback, reconnect) in [
-            (true, false, false),
-            (false, true, false),
-            (true, true, true),
+        for (mic, listen, reconnect) in [
+            (true, Listen::Off, false),
+            (false, Listen::Computer, false),
+            (true, Listen::Phone, true),
         ] {
             let settings = Settings {
                 mic,
-                playback,
+                listen,
                 reconnect,
                 ..Settings::default()
             };
@@ -2077,7 +2470,7 @@ mod tests {
                 assert!(status.reconnect_allowed);
             }
             let status = engine.stop().unwrap().status;
-            assert!(!status.desired.mic && !status.desired.playback);
+            assert!(!status.desired.mic && status.desired.listen == Listen::Off);
             assert_eq!(status.state, SessionState::Idle);
         }
         engine.cancel();
@@ -2087,14 +2480,14 @@ mod tests {
     fn capture_sources_returns_expected_sources() {
         assert_eq!(
             capture_sources(&Settings {
-                playback: true,
+                listen: Listen::Computer,
                 ..Default::default()
             }),
             vec![6, 1]
         );
         assert_eq!(
             capture_sources(&Settings {
-                playback: true,
+                listen: Listen::Computer,
                 raw_supported: true,
                 ..Default::default()
             }),
@@ -2102,7 +2495,7 @@ mod tests {
         );
         assert_eq!(
             capture_sources(&Settings {
-                playback: true,
+                listen: Listen::Computer,
                 source: 7,
                 ..Default::default()
             }),
@@ -2175,7 +2568,7 @@ mod tests {
     #[test]
     fn defaults_are_stopped_raw_and_gains_are_bounded() {
         let s = Settings::default();
-        assert!(!s.mic && !s.playback && s.reconnect);
+        assert!(!s.mic && s.listen == Listen::Off && s.reconnect);
         assert_eq!(sanitize(0.25), 0.25);
         assert_eq!(sanitize(f32::NAN), 0.0);
         assert_eq!(sanitize(1.5), 1.0);
@@ -2191,12 +2584,12 @@ mod tests {
     #[test]
     fn every_recording_mode_has_explicit_capture_policy() {
         for source in [0, 1, 5, 6, 7, 9, 10] {
-            for playback in [false, true] {
+            for listen in [Listen::Off, Listen::Computer, Listen::Phone] {
                 for raw_supported in [false, true] {
                     let settings = Settings {
                         mic: true,
                         source,
-                        playback,
+                        listen,
                         raw_supported,
                         ..Default::default()
                     };

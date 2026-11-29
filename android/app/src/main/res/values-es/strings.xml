@@ -72,7 +72,30 @@
     <string name="mute">Silenciar</string>
     <string name="mute_description">Tu computadora escucha silencio</string>
     <string name="listen">Escuchar</string>
-    <string name="listen_description">Escucha tu computadora en tu teléfono</string>
+    <string name="listen_computer">Computadora</string>
+    <string name="listen_computer_description">Escucha tu computadora en tu teléfono</string>
+    <string name="listen_phone">Teléfono</string>
+    <string name="listen_phone_summary">Escucha tu teléfono en la computadora</string>
+    <string name="listen_phone_description">Envía todo lo que suena, incluidas las llamadas. Las alarmas, los tonos y las notificaciones se quedan en el teléfono.</string>
+    <string name="listen_phone_unsupported">Necesita Android 13 o posterior</string>
+    <string name="debugging_developer_options">Para enviar el sonido del teléfono, Litz usa la depuración inalámbrica, que está en las opciones de desarrollador. Actívalas: en Información del teléfono, toca siete veces «Número de compilación».</string>
+    <string name="debugging_open_about">Abrir Información del teléfono</string>
+    <string name="debugging_steps">Para enviar el sonido del teléfono, Litz se vincula una sola vez con la depuración inalámbrica. Toca Vincular, activa la depuración inalámbrica, toca «Vincular dispositivo con un código» y escribe el código en la notificación de Litz.</string>
+    <string name="debugging_pair">Vincular</string>
+    <string name="debugging_channel">Vinculación</string>
+    <string name="debugging_title">Vincular Litz</string>
+    <string name="debugging_ask">Escribe aquí el código que muestra «Vincular dispositivo con un código».</string>
+    <string name="debugging_code">Código</string>
+    <string name="debugging_pairing">Vinculando…</string>
+    <string name="debugging_paired">Listo, Litz ya puede enviar el sonido del teléfono. Puedes apagar la depuración inalámbrica: Litz la enciende cuando la necesita.</string>
+    <string name="debugging_turn_on">Activa la depuración inalámbrica para enviar el sonido del teléfono.</string>
+    <string name="debugging_needs_wifi">La depuración inalámbrica necesita una red Wi‑Fi que permitas.</string>
+    <string name="debugging_unreachable">La depuración inalámbrica no respondió.</string>
+    <string name="sound_to">Suena en</string>
+    <string name="mute_computer">Silenciar la computadora al escuchar</string>
+    <string name="mute_computer_description">Solo suena en tu teléfono; Litz quita el silencio al terminar</string>
+    <string name="mute_phone">Silenciar el teléfono al escuchar</string>
+    <string name="mute_phone_description">Solo suena en la computadora; el teléfono vuelve a sonar al terminar</string>
     <string name="volume">Volumen</string>
     <string name="volume_percent">%1$d %%</string>
     <string name="volume_listening">Volumen de escucha</string>
@@ -189,6 +212,12 @@
     <string name="notification_idle">Inactivo</string>
     <string name="notification_stop">Detener</string>
     <string name="notification_mute">Silenciar micrófono</string>
+    <string name="notification_mute_computer">Silenciar computadora</string>
+    <string name="notification_unmute_computer">Quitar silencio</string>
+    <string name="media_play">Reproducir</string>
+    <string name="media_pause">Pausar</string>
+    <string name="media_next">Siguiente</string>
+    <string name="media_previous">Anterior</string>
 
     <!-- Messages from the phone -->
     <string name="message_service_stopped">Litz se detuvo. Activa una dirección para empezar de nuevo.</string>
@@ -196,6 +225,7 @@
     <string name="message_pair_first">Primero vincula una computadora.</string>
     <string name="message_directions_stopped">Audio detenido</string>
     <string name="message_device_disconnected">Se desconectó el dispositivo de audio elegido, así que el teléfono usa el predeterminado.</string>
+    <string name="message_phone_audio_stopped">Se dejó de enviar el sonido del teléfono.</string>
     <string name="message_local_network_needed">Permite el acceso a la red local para encontrar computadoras cercanas.</string>
     <string name="message_permission_denied">Permiso denegado. Permite el acceso a la red local y, para el micrófono, el acceso al micrófono en los ajustes de Android; luego inténtalo de nuevo.</string>
     <string name="discovery_failed">La búsqueda de computadoras cercanas falló (%1$d). Revisa los permisos de red y toca Actualizar.</string>

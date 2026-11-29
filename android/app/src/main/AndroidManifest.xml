@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -9,6 +10,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Granted through wireless debugging, to switch it on when starting the capture helper. -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application android:label="@string/app_name" android:theme="@style/AppTheme"
         android:icon="@mipmap/ic_launcher"
@@ -23,5 +27,7 @@
         <service android:name=".SessionService" android:exported="false"
             android:foregroundServiceType="microphone|mediaPlayback"
             android:stopWithTask="false" />
+        <service android:name=".DebuggingSetup" android:exported="false"
+            android:foregroundServiceType="shortService" />
     </application>
 </manifest>

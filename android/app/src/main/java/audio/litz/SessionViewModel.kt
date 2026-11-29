@@ -16,6 +16,7 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import audio.litz.native.Failure
+import audio.litz.native.Listen
 import audio.litz.native.Pairing
 import audio.litz.native.PairingState
 import audio.litz.native.Route
@@ -43,7 +44,7 @@ private const val IDLE_CLOSE_MS = 30_000L
 
 @Immutable
 internal data class UiState(
-    val settings: Settings = Settings(),
+    val settings: Settings = Settings(listen = Listen.OFF),
     val session: SessionStatus = SessionStatus(),
     val paired: Boolean = false,
     val desktop: String = "",
@@ -59,7 +60,19 @@ internal data class UiState(
     val discovering: Boolean = false,
     val quiet: Boolean = false,
     val usb: UsbLink? = null,
+    /** The direction listening takes when it starts. */
+    val direction: Listen = Listen.COMPUTER,
+    val phoneAudio: PhoneAudio = PhoneAudio.UNSUPPORTED,
 )
+
+/** What listening to the phone needs before it can start. */
+internal enum class PhoneAudio {
+    /** The capture helper needs Android 13. */
+    UNSUPPORTED,
+    DEVELOPER_OPTIONS,
+    PAIRING,
+    READY,
+}
 
 class SessionViewModel(application: Application) : AndroidViewModel(application) {
     private val context
@@ -93,14 +106,16 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     internal fun visible(value: Boolean) {
         visible = value
         idleClose?.cancel()
-        if (value) reconnectIfIdle()
-        else
+        if (value) {
+            reconnectIfIdle()
+            // The person may come back from pairing in Settings.
+            mutable.update { it.copy(phoneAudio = phoneAudio()) }
+        } else
             idleClose =
                 viewModelScope.launch {
                     delay(IDLE_CLOSE_MS)
                     val ui = mutable.value
-                    if (!ui.settings.mic && !ui.settings.playback && ui.pairing == null)
-                        service?.disconnectAndWait()
+                    if (!ui.settings.streaming && ui.pairing == null) service?.disconnectAndWait()
                 }
     }
 
@@ -162,8 +177,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 ui.pairing == null &&
                 !ui.session.pending &&
                 !Snapshot(ui.session).connected &&
-                !ui.settings.mic &&
-                !ui.settings.playback
+                !ui.settings.streaming
         ) {
             ui.nearby
                 .firstOrNull { it.fingerprint == ui.selected }
@@ -213,7 +227,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                             val moved = link.endpoint != null && link.endpoint != before?.endpoint
                             val rerouted = before != null && link.subnets != before.subnets
                             val ui = mutable.value
-                            if (moved && !ui.settings.mic && !ui.settings.playback) {
+                            if (moved && !ui.settings.streaming) {
                                 val saved =
                                     withContext(Dispatchers.IO) { IdentityStore(context).saved() }
                                 mutable.update { it.copy(saved = saved) }
@@ -230,6 +244,9 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                                 it.copy(
                                     session = status,
                                     paired = it.paired || enrolled,
+                                    // A failure may be wireless debugging forgetting Litz.
+                                    phoneAudio =
+                                        if (status.error != null) phoneAudio() else it.phoneAudio,
                                     settings =
                                         mergePreferences(
                                             if (
@@ -253,7 +270,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                 usbWatch?.cancel()
                 mutable.update {
                     it.copy(
-                        settings = it.settings.copy(mic = false, playback = false),
+                        settings = it.settings.stopped(),
                         session = SessionStatus(),
                         message = UiText(R.string.message_service_stopped),
                     )
@@ -291,9 +308,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val stored = async(Dispatchers.IO) { IdentityStore(context).computers() }
                 val preferences = Preferences(context).read()
+                val direction = Preferences(context).direction()
                 val (identity, saved, selected) = stored.await()
                 mutable.update {
                     it.copy(
+                        direction = direction,
                         settings =
                             if (it.session.status == null && !it.session.pending) preferences
                             else it.settings,
@@ -443,7 +462,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
                         saved = saved,
                         selected = null,
                         paired = false,
-                        settings = it.settings.copy(mic = false, playback = false),
+                        settings = it.settings.stopped(),
                         message = UiText(R.string.computer_forgotten),
                     )
                 }
@@ -511,6 +530,24 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun microphoneLevel(): Float? = service?.microphoneLevel()
 
+    /** The direction listening takes when it starts, kept while it is off. */
+    internal fun direction(listen: Listen) {
+        mutable.update { it.copy(direction = listen) }
+        viewModelScope.launch { Preferences(context).writeDirection(listen) }
+    }
+
+    private fun phoneAudio(): PhoneAudio =
+        when {
+            Build.VERSION.SDK_INT < 33 -> PhoneAudio.UNSUPPORTED
+            WirelessDebugging(context).paired() -> PhoneAudio.READY
+            android.provider.Settings.Global.getInt(
+                context.contentResolver,
+                android.provider.Settings.Global.DEVELOPMENT_SETTINGS_ENABLED,
+                0,
+            ) == 0 -> PhoneAudio.DEVELOPER_OPTIONS
+            else -> PhoneAudio.PAIRING
+        }
+
     internal fun startAuthorized(settings: Settings) {
         if (!mutable.value.paired) {
             message(UiText(R.string.message_pair_first))
@@ -533,7 +570,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
 
     internal fun stop() {
         draft = null
-        val current = mutable.value.settings.copy(mic = false, playback = false)
+        val current = mutable.value.settings.stopped()
         service?.update(current)
             ?: runCatching {
                     context.startService(
@@ -548,7 +585,7 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
 
     internal fun applyGains() {
-        if (mutable.value.settings.mic || mutable.value.settings.playback) {
+        if (mutable.value.settings.streaming) {
             service?.update(mutable.value.settings)
             draft = null
         }

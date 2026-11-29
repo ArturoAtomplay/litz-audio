@@ -13,6 +13,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -23,11 +24,15 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import androidx.annotation.DrawableRes
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Immutable
 import audio.litz.native.Engine
 import audio.litz.native.Failure
+import audio.litz.native.Listen
+import audio.litz.native.MediaAction
+import audio.litz.native.MediaStatus
 import audio.litz.native.Route
 import audio.litz.native.SessionState
 import audio.litz.native.Settings
@@ -60,7 +65,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 @Immutable
 internal data class SessionStatus(
-    val settings: Settings = Settings(),
+    val settings: Settings = Settings(listen = Listen.OFF),
     val status: Status? = null,
     val pending: Boolean = false,
     val error: UiText? = null,
@@ -89,7 +94,9 @@ class SessionService : Service() {
     private var stopGeneration = 0
     private val mutable = MutableStateFlow(SessionStatus())
     internal val status = mutable.asStateFlow()
-    private var desired = Settings()
+    private var desired = Settings(listen = Listen.OFF)
+    private var capture: ShellAudio? = null
+    private var computerMedia: ComputerMedia? = null
     private lateinit var audio: AudioManager
     private var foreground = false
     private var foregroundTypes = 0
@@ -194,7 +201,7 @@ class SessionService : Service() {
      * the tether goes. Whether to look again soon: USB is up but not in use yet.
      */
     private suspend fun followUsb(): Boolean {
-        val streaming = desired.mic || desired.playback
+        val streaming = desired.streaming
         if (!streaming && !watchUsbWhenIdle() && usbLink.value != null) return false
         val (interfaces, saved, found) =
             try {
@@ -269,7 +276,7 @@ class SessionService : Service() {
         selectedAddress.withLock {
             val link = usbLink.value
             if (link?.endpoint?.first == fingerprint) return@withLock
-            if ((desired.mic || desired.playback) && !link?.subnets.isNullOrEmpty()) return@withLock
+            if (desired.streaming && !link?.subnets.isNullOrEmpty()) return@withLock
             val moved =
                 withContext(Dispatchers.IO) {
                     IdentityStore(this@SessionService).updateAddress(fingerprint, endpoint)
@@ -291,33 +298,49 @@ class SessionService : Service() {
                     val settings =
                         settingsFrom(intent.getBundleExtra("settings") ?: error("Missing settings"))
                     // Only the visible Activity issues START. No boot receiver,
-                    // sticky restart, remote command, or notification can enable mic.
-                    require(settings.mic || settings.playback)
+                    // sticky restart, remote command, or notification can enable mic
+                    // or capture the phone's playback.
+                    require(settings.streaming)
                     if (settings.mic)
                         require(
                             checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                                 PackageManager.PERMISSION_GRANTED
                         )
+                    if (settings.listen == Listen.PHONE) require(Build.VERSION.SDK_INT >= 33)
                     promote(settings)
                     update(settings)
                 } catch (e: Exception) {
                     fail(e.text())
                 }
             }
-            STOP -> update(desired.copy(mic = false, playback = false))
+            STOP -> update(desired.stopped())
             MUTE -> if (active && desired.mic) update(desired.copy(muted = true))
+            MUTE_COMPUTER -> if (active) muteComputer(true)
+            UNMUTE_COMPUTER -> if (active) muteComputer(false)
+            PLAY -> if (active) mediaControl(MediaAction.PLAY)
+            PAUSE -> if (active) mediaControl(MediaAction.PAUSE)
+            NEXT -> if (active) mediaControl(MediaAction.NEXT)
+            PREVIOUS -> if (active) mediaControl(MediaAction.PREVIOUS)
         }
         return START_NOT_STICKY
     }
 
     @RequiresApi(29)
-    private fun serviceTypes(s: Settings): Int =
-        (if (s.mic && Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-        else 0) or (if (s.playback) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+    private fun serviceTypes(s: Settings): Int {
+        var types = 0
+        if (s.mic && Build.VERSION.SDK_INT >= 30)
+            types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        when (s.listen) {
+            Listen.COMPUTER,
+            Listen.PHONE -> types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            Listen.OFF -> {}
+        }
+        return types
+    }
 
     private fun promote(s: Settings) {
         val types = if (Build.VERSION.SDK_INT >= 29) serviceTypes(s) else 0
-        require(s.mic || s.playback)
+        require(s.streaming)
         // Android 14+ checks microphone while-in-use permissions here.
         if (Build.VERSION.SDK_INT >= 29 && types != 0)
             startForeground(NOTIFICATION, notification(R.string.notification_connecting, s), types)
@@ -357,7 +380,7 @@ class SessionService : Service() {
     @SuppressLint("InlinedApi")
     private suspend fun applyLocked(reason: UiText?) {
         val generation = stopGeneration
-        if (!desired.mic && !desired.playback) {
+        if (!desired.streaming) {
             val result = native { it.stop() }
             active = controlConnected
             releaseLocks()
@@ -365,6 +388,8 @@ class SessionService : Service() {
                 removeForeground()
                 foreground = false
             }
+            syncCapture()
+            syncComputerMedia()
             mutable.value =
                 SessionStatus(
                     desired,
@@ -377,12 +402,13 @@ class SessionService : Service() {
             return
         }
         promote(desired)
+        syncCapture()
         // Listening deliberately mixes with other media, including YouTube.
         // Claiming AUDIOFOCUS_GAIN pauses the other app and invites Android to
         // mute us when it resumes. Hardware routing remains shared as well.
         openEngine()
         if (generation != stopGeneration) {
-            desired = desired.copy(mic = false, playback = false)
+            desired = desired.stopped()
             applyLocked(reason)
             return
         }
@@ -407,6 +433,61 @@ class SessionService : Service() {
                         .map { it.id },
             )
         publish(native { it.set(desired) }, reason)
+    }
+
+    /**
+     * Captures the phone's playback for as long as listening sends it. The capture outlives
+     * reconnections and ends with listening.
+     */
+    private fun syncCapture() {
+        if (desired.listen != Listen.PHONE || !foreground) {
+            capture?.close()
+            capture = null
+            return
+        }
+        capture?.let {
+            it.phoneSounds(!desired.mutePhone)
+            return
+        }
+        capture =
+            ShellAudio(
+                WirelessDebugging(this),
+                phoneSounds = !desired.mutePhone,
+                deliver = { pcm -> synchronized(lifetime) { engine?.phoneAudio(pcm) } },
+                onStopped = { reason ->
+                    if (desired.listen == Listen.PHONE)
+                        update(desired.copy(listen = Listen.OFF), reason)
+                },
+            )
+    }
+
+    /** The computer's player as the phone's media session, while the phone listens to it. */
+    private fun syncComputerMedia() {
+        if (desired.listen != Listen.COMPUTER || !foreground) {
+            computerMedia?.release()
+            computerMedia = null
+            return
+        }
+        val media =
+            computerMedia
+                ?: ComputerMedia(
+                        this,
+                        control = ::mediaControl,
+                        muteComputer = ::muteComputer,
+                        stop = { update(desired.stopped()) },
+                    )
+                    .also { computerMedia = it }
+        val status = mutable.value.status
+        media.update(
+            status?.desktopRoutes?.name ?: getString(R.string.app_name),
+            status?.media,
+            desired.muteComputer,
+            ComputerMedia.Labels(
+                mute = getString(R.string.notification_mute_computer),
+                unmute = getString(R.string.notification_unmute_computer),
+                stop = getString(R.string.notification_stop),
+            ),
+        )
     }
 
     /** Runs with [mutex] held, which keeps a second engine from opening. */
@@ -529,7 +610,7 @@ class SessionService : Service() {
             listOf(status?.microphone, status?.listening).mapIndexed { index, direction ->
                 direction?.error?.let { failureText(it, index) }
                     ?: error?.takeIf {
-                        !reachable && if (index == 0) desired.mic else desired.playback
+                        !reachable && if (index == 0) desired.mic else desired.listen != Listen.OFF
                     }
                     ?: mutable.value.directionErrors[index].takeIf { direction?.running != true }
             }
@@ -543,7 +624,7 @@ class SessionService : Service() {
             )
         val hasAudio = status?.microphone?.running == true || status?.listening?.running == true
         val reconnecting = status?.state == SessionState.RECONNECTING
-        if (!desired.mic && !desired.playback && foreground) {
+        if (!desired.streaming && foreground) {
             val movedAway = status?.owned != true && !status?.owner.isNullOrBlank()
             applyLocked(
                 error ?: if (movedAway) null else UiText(R.string.message_directions_stopped)
@@ -551,7 +632,7 @@ class SessionService : Service() {
             return
         }
         if (!hasAudio && !reconnecting && error != null && foreground) {
-            desired = desired.copy(mic = false, playback = false)
+            desired = desired.stopped()
             localError = error
             applyLocked(error)
             return
@@ -563,9 +644,10 @@ class SessionService : Service() {
             foreground &&
                 Build.VERSION.SDK_INT >= 29 &&
                 foregroundTypes != serviceTypes(desired) &&
-                (desired.mic || desired.playback)
+                (desired.streaming)
         )
             promote(desired)
+        syncComputerMedia()
         if (foreground)
             getSystemService(NotificationManager::class.java)
                 .notify(NOTIFICATION, notification(stateText(status?.state), desired))
@@ -601,7 +683,7 @@ class SessionService : Service() {
         stopGeneration++
         synchronized(lifetime) { engine?.cancel() }
         mutex.withLock {
-            desired = desired.copy(mic = false, playback = false)
+            desired = desired.stopped()
             controlConnected = false
             applyLocked(null)
             closeEngine()
@@ -611,6 +693,16 @@ class SessionService : Service() {
     }
 
     internal fun route(revision: ULong, route: Route) = control { it.route(revision, route) }
+
+    /** Saves the choice to mute the computer while listening, and applies it at once. */
+    private fun muteComputer(muted: Boolean) {
+        val next = desired.copy(muteComputer = muted)
+        val before = desired
+        scope.launch { Preferences(this@SessionService).writeChanged(before, next) }
+        update(next)
+    }
+
+    internal fun mediaControl(action: MediaAction) = control { it.mediaControl(action) }
 
     private var pendingVoice: VoiceSettings? = null
     private var voiceJob: Job? = null
@@ -675,7 +767,7 @@ class SessionService : Service() {
 
     private fun fail(message: UiText) {
         stopGeneration++
-        desired = desired.copy(mic = false, playback = false, muted = false)
+        desired = desired.stopped().copy(muted = false)
         active = false
         controlConnected = false
         synchronized(lifetime) { engine?.cancel() }
@@ -684,6 +776,8 @@ class SessionService : Service() {
             removeForeground()
             foreground = false
         }
+        syncCapture()
+        syncComputerMedia()
         mutable.value = SessionStatus(settings = desired, error = message)
         scope.launch { mutex.withLock { closeEngine() } }
         stopSelf()
@@ -707,6 +801,13 @@ class SessionService : Service() {
                 Intent(this, SessionService::class.java).setAction(name),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
+        fun button(@DrawableRes icon: Int?, @StringRes label: Int, name: String, code: Int) =
+            Notification.Action.Builder(
+                    icon?.let { Icon.createWithResource(this, it) },
+                    getString(label),
+                    action(name, code),
+                )
+                .build()
         val open =
             PendingIntent.getActivity(
                 this,
@@ -714,7 +815,8 @@ class SessionService : Service() {
                 Intent(this, MainActivity::class.java),
                 PendingIntent.FLAG_IMMUTABLE,
             )
-        val desktop = mutable.value.status?.desktop.orEmpty()
+        val status = mutable.value.status
+        val desktop = status?.desktop.orEmpty()
         val snapshot = Snapshot(mutable.value)
         val microphone =
             when {
@@ -726,7 +828,7 @@ class SessionService : Service() {
         val builder =
             if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
             else @Suppress("DEPRECATION") Notification.Builder(this)
-        return builder
+        builder
             .setSmallIcon(R.drawable.ic_stat_litz)
             .setContentTitle(getString(R.string.notification_title, desktop))
             .setContentText(
@@ -740,25 +842,59 @@ class SessionService : Service() {
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(
-                Notification.Action.Builder(
-                        null,
-                        getString(R.string.notification_stop),
-                        action(STOP, 1),
+        val media = computerMedia
+        if (media == null) {
+            builder.addAction(button(null, R.string.notification_stop, STOP, 1))
+            if (s.mic && !s.muted)
+                builder.addAction(button(null, R.string.notification_mute, MUTE, 2))
+            return builder.build()
+        }
+        // Android 13 and later draw these from the media session instead.
+        val player = status?.media
+        val playing = player?.status == MediaStatus.PLAYING
+        val transport = buildList {
+            if (player?.actions?.previous == true)
+                add(button(R.drawable.ic_media_previous, R.string.media_previous, PREVIOUS, 3))
+            if (playing && player.actions.pause)
+                add(button(R.drawable.ic_media_pause, R.string.media_pause, PAUSE, 4))
+            else if (player?.actions?.play == true)
+                add(button(R.drawable.ic_media_play, R.string.media_play, PLAY, 5))
+            if (player?.actions?.next == true)
+                add(button(R.drawable.ic_media_next, R.string.media_next, NEXT, 6))
+        }
+        val extra = buildList {
+            if (s.muteComputer)
+                add(
+                    button(
+                        R.drawable.ic_speaker_off,
+                        R.string.notification_unmute_computer,
+                        UNMUTE_COMPUTER,
+                        7,
                     )
-                    .build()
+                )
+            else
+                add(
+                    button(
+                        R.drawable.ic_speaker_on,
+                        R.string.notification_mute_computer,
+                        MUTE_COMPUTER,
+                        8,
+                    )
+                )
+            add(button(R.drawable.ic_media_stop, R.string.notification_stop, STOP, 1))
+        }
+        (transport + extra).forEach(builder::addAction)
+        player?.title?.let { title ->
+            builder.setContentTitle(title)
+            builder.setContentText(player.artist ?: player.player)
+        }
+        val compact = if (transport.isEmpty()) extra.indices else transport.indices
+        return builder
+            .setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(media.token)
+                    .setShowActionsInCompactView(*compact.toList().toIntArray())
             )
-            .apply {
-                if (s.mic && !s.muted)
-                    addAction(
-                        Notification.Action.Builder(
-                                null,
-                                getString(R.string.notification_mute),
-                                action(MUTE, 2),
-                            )
-                            .build()
-                    )
-            }
             .build()
     }
 
@@ -774,6 +910,10 @@ class SessionService : Service() {
         audio.unregisterAudioDeviceCallback(devices)
         unregisterReceiver(usbChanged)
         releaseLocks()
+        capture?.close()
+        capture = null
+        computerMedia?.release()
+        computerMedia = null
         detachEngine()?.let { (closing, watching) ->
             executor.execute {
                 runBlocking { watching?.join() }
@@ -788,6 +928,12 @@ class SessionService : Service() {
         internal const val START = "audio.litz.START"
         internal const val STOP = "audio.litz.STOP"
         private const val MUTE = "audio.litz.MUTE"
+        private const val MUTE_COMPUTER = "audio.litz.MUTE_COMPUTER"
+        private const val UNMUTE_COMPUTER = "audio.litz.UNMUTE_COMPUTER"
+        private const val PLAY = "audio.litz.PLAY"
+        private const val PAUSE = "audio.litz.PAUSE"
+        private const val NEXT = "audio.litz.NEXT"
+        private const val PREVIOUS = "audio.litz.PREVIOUS"
         private const val CHANNEL = "session"
         private const val TAG = "Litz"
         // Hidden in the SDK, but sent to every app.

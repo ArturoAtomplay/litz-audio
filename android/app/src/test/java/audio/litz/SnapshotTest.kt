@@ -2,6 +2,7 @@ package audio.litz
 
 import audio.litz.native.Direction
 import audio.litz.native.Failure
+import audio.litz.native.Listen
 import audio.litz.native.SessionState
 import audio.litz.native.Settings
 import audio.litz.native.Status
@@ -21,13 +22,14 @@ internal fun status(
         enrolled = true,
         desktop = "192.0.2.1:47165",
         connectedEndpoint = connectedEndpoint,
-        desired = Settings(),
+        desired = Settings(listen = Listen.OFF),
         microphone = microphone,
         listening = Direction(false, null),
         owner = null,
         ownershipGeneration = null,
         owned = true,
         desktopRoutes = null,
+        media = null,
         error = null,
         audio = null,
         callbackFrames = null,

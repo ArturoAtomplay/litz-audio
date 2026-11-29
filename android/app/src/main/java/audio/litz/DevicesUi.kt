@@ -2,6 +2,7 @@ package audio.litz
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.Canvas
@@ -35,6 +36,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -59,6 +63,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import audio.litz.native.DesktopRoutes
+import audio.litz.native.Listen
 import audio.litz.native.Route
 import audio.litz.native.SavedComputer
 import audio.litz.native.SessionState
@@ -110,8 +115,10 @@ internal fun DevicesApp(
     route: (ULong, Route) -> Unit = { _, _ -> },
     refreshRoutes: () -> Unit = {},
     voice: (ULong, VoiceSettings) -> Unit = { _, _ -> },
+    direction: (Listen) -> Unit = {},
     refreshReadings: () -> Unit = {},
     microphoneLevel: () -> Float? = { null },
+    pairDebugging: () -> Unit = {},
 ) {
     var screen by rememberSaveable { mutableStateOf(Screen.Home) }
     BackHandler(enabled = screen != Screen.Home) { screen = Screen.Home }
@@ -213,13 +220,14 @@ internal fun DevicesApp(
                             MicrophoneCard(ui.settings, status, busy, start)
                             ListenCard(
                                 ui.settings,
+                                ui.direction,
+                                ui.phoneAudio,
                                 status,
                                 busy,
                                 start,
                                 edit,
                                 apply,
-                                route,
-                                refreshRoutes,
+                                ListenActions(direction, route, refreshRoutes, pairDebugging),
                             )
                         }
                     Screen.Computers ->
@@ -575,62 +583,220 @@ private fun MicrophoneCard(
     }
 }
 
+/** What the listening card can ask of the session, besides starting it. */
+internal class ListenActions(
+    val direction: (Listen) -> Unit,
+    val route: (ULong, Route) -> Unit,
+    val refreshRoutes: () -> Unit,
+    val pairDebugging: () -> Unit,
+)
+
 @Composable
 private fun ListenCard(
     settings: Settings,
+    direction: Listen,
+    phoneAudio: PhoneAudio,
     status: Snapshot,
     busy: Boolean,
     start: (Settings) -> Unit,
     edit: (Settings) -> Unit,
     apply: () -> Unit,
-    route: (ULong, Route) -> Unit,
-    refreshRoutes: () -> Unit,
+    actions: ListenActions,
 ) {
     val takeover = status.generation.takeIf { status.inUse }
-    val listeningVolume = stringResource(R.string.volume_listening)
+    val on = settings.listen != Listen.OFF
+    val shown = if (on) settings.listen else direction
+    val ready = shown != Listen.PHONE || phoneAudio == PhoneAudio.READY
+    fun listen(listen: Listen) =
+        start(settings.copy(listen = listen, input = 0, output = 0, takeover = takeover))
     DirectionCard(
         stringResource(R.string.listen),
-        stringResource(R.string.listen_description),
-        settings.playback,
+        stringResource(
+            if (shown == Listen.PHONE) R.string.listen_phone_summary
+            else R.string.listen_computer_description
+        ),
+        on,
         status.error(1),
-        busy,
-        toggle = { on ->
-            start(settings.copy(playback = on, input = 0, output = 0, takeover = takeover))
+        busy || (!on && !ready),
+        toggle = { listen(if (it) shown else Listen.OFF) },
+        choice = {
+            DirectionChoice(shown, phoneAudio != PhoneAudio.UNSUPPORTED, enabled = !busy) { next ->
+                actions.direction(next)
+                val nextReady = next != Listen.PHONE || phoneAudio == PhoneAudio.READY
+                if (on && next != settings.listen) listen(if (nextReady) next else Listen.OFF)
+            }
+            if (!ready) PhoneSetup(phoneAudio, actions.pairDebugging)
         },
     ) {
-        Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
-            Row(Modifier.fillMaxWidth()) {
+        val routes = status.routes
+        val controls = !busy && status.connected && !status.inUse
+        when (shown) {
+            Listen.PHONE -> {
                 Text(
-                    stringResource(R.string.volume),
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    stringResource(R.string.volume_percent, (settings.playbackGain * 100).toInt()),
+                    stringResource(R.string.listen_phone_description),
+                    Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                ComputerOutput(
+                    stringResource(R.string.sound_to),
+                    routes,
+                    controls,
+                    actions.route,
+                    actions.refreshRoutes,
+                )
+                SettingRow(
+                    stringResource(R.string.mute_phone),
+                    stringResource(R.string.mute_phone_description),
+                    enabled = !busy && !status.inUse,
+                    onClick = { start(settings.copy(mutePhone = !settings.mutePhone)) },
+                ) {
+                    Switch(
+                        checked = settings.mutePhone,
+                        onCheckedChange = null,
+                        enabled = !busy && !status.inUse,
+                    )
+                }
             }
-            Slider(
-                value = settings.playbackGain,
-                onValueChange = { edit(settings.copy(playbackGain = it)) },
-                valueRange = 0f..2f,
-                enabled = !busy && !status.inUse,
-                modifier = Modifier.semantics { contentDescription = listeningVolume },
-                onValueChangeFinished = apply,
+            Listen.COMPUTER,
+            Listen.OFF -> {
+                ListeningVolume(settings, enabled = !busy && !status.inUse, edit, apply)
+                ComputerOutput(
+                    stringResource(R.string.sound_from),
+                    routes,
+                    controls,
+                    actions.route,
+                    actions.refreshRoutes,
+                )
+                SettingRow(
+                    stringResource(R.string.mute_computer),
+                    stringResource(R.string.mute_computer_description),
+                    enabled = !busy && !status.inUse,
+                    onClick = { start(settings.copy(muteComputer = !settings.muteComputer)) },
+                ) {
+                    Switch(
+                        checked = settings.muteComputer,
+                        onCheckedChange = null,
+                        enabled = !busy && !status.inUse,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ListeningVolume(
+    settings: Settings,
+    enabled: Boolean,
+    edit: (Settings) -> Unit,
+    apply: () -> Unit,
+) {
+    val listeningVolume = stringResource(R.string.volume_listening)
+    Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+        Row(Modifier.fillMaxWidth()) {
+            Text(
+                stringResource(R.string.volume),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.bodyLarge,
             )
             Text(
-                stringResource(R.string.volume_boost_hint),
-                style = MaterialTheme.typography.bodySmall,
+                stringResource(R.string.volume_percent, (settings.playbackGain * 100).toInt()),
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        ComputerOutput(
-            status.routes,
-            enabled = !busy && status.connected && !status.inUse,
-            route = route,
-            refresh = refreshRoutes,
+        Slider(
+            value = settings.playbackGain,
+            onValueChange = { edit(settings.copy(playbackGain = it)) },
+            valueRange = 0f..2f,
+            enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = listeningVolume },
+            onValueChangeFinished = apply,
         )
+        Text(
+            stringResource(R.string.volume_boost_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+/** Which way listening goes; the phone's own sound needs Android 10. */
+/**
+ * The one-time setup listening to the phone needs: Litz reaches the shell user through wireless
+ * debugging, which hides among the developer options.
+ */
+@Composable
+private fun PhoneSetup(phoneAudio: PhoneAudio, pair: () -> Unit) {
+    val context = LocalContext.current
+    Column(
+        Modifier.padding(horizontal = 20.dp).padding(bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        val steps =
+            when (phoneAudio) {
+                PhoneAudio.UNSUPPORTED -> R.string.listen_phone_unsupported
+                PhoneAudio.DEVELOPER_OPTIONS -> R.string.debugging_developer_options
+                PhoneAudio.PAIRING,
+                PhoneAudio.READY -> R.string.debugging_steps
+            }
+        Text(
+            stringResource(steps),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        when (phoneAudio) {
+            PhoneAudio.DEVELOPER_OPTIONS ->
+                OutlinedButton(
+                    onClick = {
+                        context.startActivity(
+                            Intent(android.provider.Settings.ACTION_DEVICE_INFO_SETTINGS)
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.debugging_open_about))
+                }
+            PhoneAudio.PAIRING ->
+                OutlinedButton(onClick = pair, modifier = Modifier.fillMaxWidth()) {
+                    Text(stringResource(R.string.debugging_pair))
+                }
+            PhoneAudio.UNSUPPORTED,
+            PhoneAudio.READY -> Unit
+        }
+    }
+}
+
+@Composable
+private fun DirectionChoice(
+    shown: Listen,
+    phoneSupported: Boolean,
+    enabled: Boolean,
+    choose: (Listen) -> Unit,
+) {
+    val options =
+        listOf(Listen.COMPUTER to R.string.listen_computer, Listen.PHONE to R.string.listen_phone)
+    Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 12.dp)) {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            options.forEachIndexed { index, (listen, label) ->
+                SegmentedButton(
+                    selected = shown == listen,
+                    onClick = { choose(listen) },
+                    shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                    enabled = enabled && (listen != Listen.PHONE || phoneSupported),
+                ) {
+                    Text(stringResource(label), maxLines = 1)
+                }
+            }
+        }
+        if (!phoneSupported)
+            Text(
+                stringResource(R.string.listen_phone_unsupported),
+                Modifier.padding(top = 4.dp),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
     }
 }
 
@@ -642,6 +808,7 @@ private fun DirectionCard(
     error: UiText?,
     busy: Boolean,
     toggle: (Boolean) -> Unit,
+    choice: @Composable ColumnScope.() -> Unit = {},
     details: @Composable ColumnScope.() -> Unit,
 ) {
     OutlinedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp)) {
@@ -669,6 +836,7 @@ private fun DirectionCard(
                 }
                 Switch(checked = on, onCheckedChange = null, enabled = !busy)
             }
+            choice()
             if (on) {
                 HorizontalDivider(Modifier.padding(horizontal = 20.dp))
                 details()
@@ -684,6 +852,7 @@ private fun DirectionCard(
 
 @Composable
 private fun ComputerOutput(
+    title: String,
     routes: DesktopRoutes?,
     enabled: Boolean,
     route: (ULong, Route) -> Unit,
@@ -691,7 +860,7 @@ private fun ComputerOutput(
 ) {
     var outputs by remember { mutableStateOf(false) }
     SettingRow(
-        stringResource(R.string.sound_from),
+        title,
         routes?.let { routeDescription(it.effective, it) } ?: stringResource(R.string.unavailable),
         enabled = enabled && routes != null,
         onClick = {
@@ -705,7 +874,7 @@ private fun ComputerOutput(
             route(routes.revision, Route.Mirror(name))
             outputs = false
         }
-        AudioChoiceSheet(stringResource(R.string.sound_from), dismiss = { outputs = false }) {
+        AudioChoiceSheet(title, dismiss = { outputs = false }) {
             AudioChoiceRow(
                 stringResource(R.string.output_default),
                 selected = mirror != null && mirror.name == null,

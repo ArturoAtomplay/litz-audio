@@ -1,6 +1,7 @@
 package audio.litz
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -10,6 +11,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -63,6 +65,13 @@ class MainActivity : ComponentActivity() {
                         if (granted) vm.startDiscovery()
                         else vm.message(UiText(R.string.message_local_network_needed))
                     }
+                val notifications =
+                    rememberLauncherForActivityResult(
+                        ActivityResultContracts.RequestPermission()
+                    ) { granted ->
+                        if (granted && Build.VERSION.SDK_INT >= 33) pairDebugging()
+                        else vm.message(UiText(R.string.message_permission_denied))
+                    }
                 LaunchedEffect(Unit) {
                     if (needsLocalNetwork()) discoveryPermission.launch(LOCAL_NETWORK)
                     else vm.startDiscovery()
@@ -84,7 +93,7 @@ class MainActivity : ComponentActivity() {
                         connectPending = false
                     }
                 fun authorize(settings: Settings?) {
-                    if (settings != null && !settings.mic && !settings.playback) {
+                    if (settings != null && !settings.streaming) {
                         vm.stop()
                         return
                     }
@@ -132,11 +141,37 @@ class MainActivity : ComponentActivity() {
                     route = vm::route,
                     refreshRoutes = vm::refreshRoutes,
                     voice = vm::voice,
+                    direction = vm::direction,
                     refreshReadings = vm::refreshReadings,
                     microphoneLevel = vm::microphoneLevel,
+                    pairDebugging = {
+                        // Listening to the phone, and so its setup, needs Android 13.
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            if (
+                                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                                    PackageManager.PERMISSION_GRANTED
+                            )
+                                pairDebugging()
+                            else notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
                 )
             }
         }
+    }
+
+    /**
+     * Shows the notification that takes the pairing code, then wireless debugging in Settings,
+     * where the person asks for a code.
+     */
+    @RequiresApi(33)
+    private fun pairDebugging() {
+        DebuggingSetup.ask(this)
+        startActivity(
+            Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+                // Settings scrolls to and highlights the preference this names.
+                .putExtra(":settings:fragment_args_key", "toggle_adb_wireless")
+        )
     }
 
     /** Android 17 asks the person before an app may reach the local network. */

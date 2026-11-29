@@ -18,8 +18,8 @@ use host as platform;
 
 pub use identity::Identity;
 use litz_core::protocol::{
-    Code, DesktopRoutes, Endpoint, InputSensitivity, OutputState, Route, Suppression, VoiceRuntime,
-    VoiceSettings,
+    Code, DesktopRoutes, Endpoint, InputSensitivity, MediaAction, MediaActions, MediaState,
+    MediaStatus, OutputState, Route, Suppression, VoiceRuntime, VoiceSettings,
 };
 use std::net::SocketAddr;
 
@@ -110,6 +110,39 @@ struct VoiceSettings {
 struct Endpoint {
     name: String,
     label: String,
+}
+
+#[uniffi::remote(Enum)]
+enum MediaStatus {
+    Playing,
+    Paused,
+    Stopped,
+}
+
+#[uniffi::remote(Enum)]
+enum MediaAction {
+    Play,
+    Pause,
+    Next,
+    Previous,
+}
+
+#[uniffi::remote(Record)]
+struct MediaActions {
+    play: bool,
+    pause: bool,
+    next: bool,
+    previous: bool,
+}
+
+#[uniffi::remote(Record)]
+struct MediaState {
+    player: String,
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    status: MediaStatus,
+    actions: MediaActions,
 }
 
 #[uniffi::remote(Record)]

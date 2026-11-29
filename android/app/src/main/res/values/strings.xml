@@ -75,7 +75,30 @@
     <string name="mute">Mute</string>
     <string name="mute_description">Your computer hears silence</string>
     <string name="listen">Listen</string>
-    <string name="listen_description">Hear your computer on your phone</string>
+    <string name="listen_computer">Computer</string>
+    <string name="listen_computer_description">Hear your computer on your phone</string>
+    <string name="listen_phone">Phone</string>
+    <string name="listen_phone_summary">Hear your phone on your computer</string>
+    <string name="listen_phone_description">Sends everything that plays, calls included. Alarms, ringtones and notifications stay on the phone.</string>
+    <string name="listen_phone_unsupported">Needs Android 13 or later</string>
+    <string name="debugging_developer_options">To send the phone\'s sound, Litz uses wireless debugging, which sits among the developer options. Turn them on: in About phone, tap Build number seven times.</string>
+    <string name="debugging_open_about">Open About phone</string>
+    <string name="debugging_steps">To send the phone\'s sound, Litz pairs once with wireless debugging. Tap Pair, turn on wireless debugging, tap Pair device with pairing code and type the code into Litz\'s notification.</string>
+    <string name="debugging_pair">Pair</string>
+    <string name="debugging_channel">Pairing</string>
+    <string name="debugging_title">Pair Litz</string>
+    <string name="debugging_ask">Type the code that Pair device with pairing code shows.</string>
+    <string name="debugging_code">Code</string>
+    <string name="debugging_pairing">Pairing…</string>
+    <string name="debugging_paired">Done. Litz can now send the phone\'s sound. You may turn off wireless debugging: Litz turns it on when it needs it.</string>
+    <string name="debugging_turn_on">Turn on wireless debugging to send the phone\'s sound.</string>
+    <string name="debugging_needs_wifi">Wireless debugging needs a Wi-Fi network you allow.</string>
+    <string name="debugging_unreachable">Wireless debugging did not answer.</string>
+    <string name="sound_to">Plays on</string>
+    <string name="mute_computer">Mute the computer while listening</string>
+    <string name="mute_computer_description">Only your phone plays it; Litz unmutes the computer when you stop</string>
+    <string name="mute_phone">Mute the phone while listening</string>
+    <string name="mute_phone_description">Only the computer plays it; the phone sounds again when you stop</string>
     <string name="volume">Volume</string>
     <string name="volume_percent">%1$d%%</string>
     <string name="volume_listening">Listening volume</string>
@@ -192,6 +215,12 @@
     <string name="notification_idle">Idle</string>
     <string name="notification_stop">Stop</string>
     <string name="notification_mute">Mute microphone</string>
+    <string name="notification_mute_computer">Mute computer</string>
+    <string name="notification_unmute_computer">Unmute computer</string>
+    <string name="media_play">Play</string>
+    <string name="media_pause">Pause</string>
+    <string name="media_next">Next</string>
+    <string name="media_previous">Previous</string>
 
     <!-- Messages from the phone -->
     <string name="message_service_stopped">Litz stopped. Turn a direction on to start again.</string>
@@ -199,6 +228,7 @@
     <string name="message_pair_first">Pair a computer first.</string>
     <string name="message_directions_stopped">Audio stopped</string>
     <string name="message_device_disconnected">The selected audio device was disconnected, so the phone uses its default one.</string>
+    <string name="message_phone_audio_stopped">Sending your phone\'s sound stopped.</string>
     <string name="message_local_network_needed">Allow local network access to find nearby computers.</string>
     <string name="message_permission_denied">Permission denied. Allow local network access and, for the microphone, microphone access in Android settings, then try again.</string>
     <string name="discovery_failed">Nearby discovery failed (%1$d). Check network permissions and tap Refresh.</string>
