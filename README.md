@@ -5,20 +5,27 @@
 
 English | [Español](README.es.md)
 
-Litz turns an Android phone into a microphone for a Linux or Windows PC. It also works the other way: you can listen to the computer's audio on the phone. Everything goes over your local network, or a USB cable if you prefer.
+Litz turns an Android phone into a microphone for a Linux or Windows PC, and lets you listen either way: the computer's sound on the phone, or the phone's sound on the computer, calls included. Everything goes over your local network, or a USB cable if you prefer.
 
 On the computer it's a small background service called `litzd`. The phone app finds it and connects.
 
 <table align="center">
   <tr>
     <th>Home</th>
+    <th>Listening to the phone</th>
     <th>Settings</th>
   </tr>
   <tr>
-    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/home.png" width="300" alt="Home screen with the microphone and Listen turned on"></td>
-    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/settings.png" width="300" alt="Settings with RNNoise noise suppression and voice processing"></td>
+    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/home.png" width="260" alt="Home screen with the microphone on and the computer playing on the phone"></td>
+    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/listen-phone.png" width="260" alt="Listen set to Phone, with the output on the computer and the option to mute the phone"></td>
+    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/settings.png" width="260" alt="Settings with RNNoise noise suppression and voice processing"></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/images/notification.png" width="520" alt="The computer's player in the phone's notifications, with previous, pause, next, mute and stop"><br>
+  <sub>While you listen to the computer, its player shows up in the phone's notifications.</sub>
+</p>
 
 Litz is still young and you'll probably hit bugs, more so on Windows. If you do, please [open an issue](https://github.com/ArturoAtomplay/litz-audio/issues).
 
@@ -44,11 +51,11 @@ On NixOS, the flake in this repo has a module: `services.litz-audio.enable = tru
 
 ### Windows
 
-Run the installer from the [releases page](https://github.com/ArturoAtomplay/litz-audio/releases). To use the phone as a microphone you also need [VB-CABLE](https://vb-audio.com/Cable/). Listening to the PC on the phone works without it.
+Run the installer from the [releases page](https://github.com/ArturoAtomplay/litz-audio/releases). To use the phone as a microphone you also need [VB-CABLE](https://vb-audio.com/Cable/). Listening works without it, in either direction.
 
 ### Android
 
-Install the APK from the [releases page](https://github.com/ArturoAtomplay/litz-audio/releases).
+Install the APK from the [releases page](https://github.com/ArturoAtomplay/litz-audio/releases). Listening to the phone needs Android 13 or newer; everything else works from Android 6.
 
 ## Usage
 
@@ -65,6 +72,21 @@ If the phone doesn't see the computer, try **Pair by IP address**, and check tha
 With the microphone on, the PC also hears whatever comes out of the phone's speaker. Headphones fix that. Without them, the **Calls and meetings** recording mode in Settings uses the phone's echo cancellation if it has one, which makes Android treat your voice like a phone call.
 
 To see or remove paired phones from the computer, run `litzd devices` or `litzd forget NAME` (`litzd forget --all` removes every phone).
+
+### Listening
+
+Turn on **Listen** and choose which way.
+
+- **Computer**: the phone plays what the computer plays, from the output you pick. The computer's player, whether Spotify, a browser or anything else with media controls, shows up in the phone's notifications, so you can pause or skip from there. **Mute the computer while listening** leaves only the phone playing; Litz unmutes the computer when you stop.
+- **Phone**: the computer plays everything the phone plays, calls included, on the output you pick. Alarms, ringtones and notifications stay on the phone. **Mute the phone while listening** leaves only the computer playing.
+
+Litz captures the phone's sound through the phone's own wireless debugging, so it needs a one-time setup, no computer or cable required:
+
+1. Turn on the developer options: in About phone, tap Build number seven times.
+2. In Litz, choose **Phone** under Listen and tap **Pair**. Litz opens the developer options and shows a notification.
+3. Turn on **Wireless debugging**, tap **Pair device with pairing code** and type the code into Litz's notification.
+
+From then on Litz turns wireless debugging on while you listen to the phone and leaves it as it was when you stop. To undo the setup, remove Litz from the paired devices in Wireless debugging.
 
 ## Building
 

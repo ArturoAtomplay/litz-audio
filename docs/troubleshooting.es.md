@@ -81,6 +81,16 @@ Revisa también que **Silenciar** esté desactivado en la app de Litz.
 
 En la pantalla de inicio, abre **Sonido desde** y elige la salida que de verdad está sonando. **Salida predeterminada** sigue a la que esté usando la computadora.
 
+## Escuchar el teléfono no empieza o se detiene
+
+Litz arranca la captura con la depuración inalámbrica del teléfono, que solo funciona por Wi-Fi.
+
+- **"La depuración inalámbrica necesita una red Wi‑Fi que permitas"**: conecta el teléfono a una red Wi-Fi. Cuando Android pregunte si permites la depuración inalámbrica en esa red, acéptalo; con **Permitir siempre en esta red** no vuelve a preguntar.
+- **"La depuración inalámbrica ya no reconoce a Litz"**: quitaron a Litz de los dispositivos vinculados. Vuelve a vincularlo desde la tarjeta Escuchar.
+- Con las opciones de desarrollador desactivadas, Litz no puede arrancar la captura hasta que las vuelvas a activar.
+
+Si Android reinicia la depuración mientras escuchas, como puede pasar al cambiar la conexión USB, una app de música puede pausarse sola. Litz sigue escuchando; dale play otra vez.
+
 ## La computadora oye el altavoz del teléfono
 
 Con el micrófono y Escuchar activados a la vez, el micrófono capta lo que suena en el teléfono. Con audífonos se arregla. Si no tienes, ve a **Ajustes → Modo de grabación** y elige **Llamadas y reuniones**, que usa la cancelación de eco del teléfono si la tiene.

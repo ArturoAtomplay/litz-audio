@@ -5,20 +5,27 @@
 
 [English](README.md) | Español
 
-Litz convierte tu teléfono Android en un micrófono para tu PC con Linux o Windows. También funciona al revés: puedes escuchar el audio de la computadora en el teléfono. Todo va por tu red local, o por cable USB si lo prefieres.
+Litz convierte tu teléfono Android en un micrófono para tu PC con Linux o Windows, y te deja escuchar en los dos sentidos: el sonido de la computadora en el teléfono, o el del teléfono en la computadora, incluidas las llamadas. Todo va por tu red local, o por cable USB si lo prefieres.
 
 En la computadora corre un servicio pequeño en segundo plano llamado `litzd`. La app del teléfono lo encuentra y se conecta.
 
 <table align="center">
   <tr>
     <th>Inicio</th>
+    <th>Escuchar el teléfono</th>
     <th>Ajustes</th>
   </tr>
   <tr>
-    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/home.png" width="300" alt="Pantalla de inicio con el micrófono y Escuchar activados"></td>
-    <td><img src="fastlane/metadata/android/en-US/images/phoneScreenshots/settings.png" width="300" alt="Ajustes con supresión de ruido RNNoise y procesamiento de voz"></td>
+    <td><img src="fastlane/metadata/android/es-ES/images/phoneScreenshots/home.png" width="260" alt="Pantalla de inicio con el micrófono activado y la computadora sonando en el teléfono"></td>
+    <td><img src="fastlane/metadata/android/es-ES/images/phoneScreenshots/listen-phone.png" width="260" alt="Escuchar en Teléfono, con la salida de la computadora y la opción de silenciar el teléfono"></td>
+    <td><img src="fastlane/metadata/android/es-ES/images/phoneScreenshots/settings.png" width="260" alt="Ajustes con supresión de ruido RNNoise y procesamiento de voz"></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="docs/images/notification.png" width="520" alt="El reproductor de la computadora en las notificaciones del teléfono, con anterior, pausa, siguiente, silenciar y detener"><br>
+  <sub>Mientras escuchas la computadora, su reproductor aparece en las notificaciones del teléfono.</sub>
+</p>
 
 Litz todavía es joven y seguramente te vas a topar con errores, sobre todo en Windows. Si pasa, [abre un issue](https://github.com/ArturoAtomplay/litz-audio/issues) (en español está bien).
 
@@ -44,11 +51,11 @@ En NixOS, el flake de este repo trae un módulo: `services.litz-audio.enable = t
 
 ### Windows
 
-Ejecuta el instalador de la [página de releases](https://github.com/ArturoAtomplay/litz-audio/releases). Para usar el teléfono como micrófono también necesitas [VB-CABLE](https://vb-audio.com/Cable/). Escuchar la PC en el teléfono funciona sin él.
+Ejecuta el instalador de la [página de releases](https://github.com/ArturoAtomplay/litz-audio/releases). Para usar el teléfono como micrófono también necesitas [VB-CABLE](https://vb-audio.com/Cable/). Escuchar funciona sin él, en cualquier sentido.
 
 ### Android
 
-Instala el APK de la [página de releases](https://github.com/ArturoAtomplay/litz-audio/releases).
+Instala el APK de la [página de releases](https://github.com/ArturoAtomplay/litz-audio/releases). Escuchar el teléfono necesita Android 13 o posterior; todo lo demás funciona desde Android 6.
 
 ## Uso
 
@@ -65,6 +72,21 @@ Si el teléfono no ve la computadora, prueba con **Vincular por dirección IP** 
 Con el micrófono activado, la PC también oye lo que suene por el altavoz del teléfono. Con audífonos no pasa. Sin ellos, el modo de grabación **Llamadas y reuniones** en Ajustes usa la cancelación de eco del teléfono si la tiene, y Android trata tu voz como en una llamada.
 
 Para ver o quitar teléfonos vinculados desde la computadora, usa `litzd devices` o `litzd forget NOMBRE` (`litzd forget --all` quita todos).
+
+### Escuchar
+
+Activa **Escuchar** y elige en qué sentido.
+
+- **Computadora**: el teléfono reproduce lo que suena en la computadora, desde la salida que elijas. El reproductor de la computadora, sea Spotify, un navegador o cualquier otro con controles multimedia, aparece en las notificaciones del teléfono, así que puedes pausar o cambiar de canción desde ahí. **Silenciar la computadora al escuchar** deja sonando solo el teléfono; Litz le quita el silencio a la computadora al terminar.
+- **Teléfono**: la computadora reproduce todo lo que suena en el teléfono, incluidas las llamadas, en la salida que elijas. Las alarmas, los tonos y las notificaciones se quedan en el teléfono. **Silenciar el teléfono al escuchar** deja sonando solo la computadora.
+
+Litz captura el sonido del teléfono con la depuración inalámbrica del propio teléfono, así que necesita una configuración que se hace una sola vez, sin computadora ni cable:
+
+1. Activa las opciones de desarrollador: en Información del teléfono, toca siete veces Número de compilación.
+2. En Litz, elige **Teléfono** en Escuchar y toca **Vincular**. Litz abre las opciones de desarrollador y muestra una notificación.
+3. Activa la **Depuración inalámbrica**, toca **Vincular dispositivo con un código** y escribe el código en la notificación de Litz.
+
+A partir de ahí, Litz enciende la depuración inalámbrica mientras escuchas el teléfono y la deja como estaba al terminar. Para deshacer la configuración, quita a Litz de los dispositivos vinculados en Depuración inalámbrica.
 
 ## Compilar
 

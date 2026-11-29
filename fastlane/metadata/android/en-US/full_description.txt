@@ -6,7 +6,7 @@ You also need Litz on the computer. It runs on Linux (PipeWire or PulseAudio) an
 The phone shows up on the computer as a normal microphone, so you can pick it in calls, recordings and games.
 
 <b>Listen</b>
-Hear the computer's sound on the phone, from the output you choose.
+Hear the computer on the phone, or the phone on the computer, calls included. While you listen to the computer, its player's controls show up in the notification, and you can mute whichever device you aren't listening on. Listening to the phone needs Android 13 and a one-time pairing with wireless debugging.
 
 <b>Voice processing</b>
 Noise suppression, automatic level, a noise gate and a three-band equalizer. They run on the computer, not on the phone.

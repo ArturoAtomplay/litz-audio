@@ -6,7 +6,7 @@ También necesitas Litz en la computadora. Funciona en Linux (PipeWire o PulseAu
 El teléfono aparece en la computadora como un micrófono normal, así que puedes elegirlo en llamadas, grabaciones y juegos.
 
 <b>Escucha</b>
-Oye en el teléfono lo que suena en la computadora, desde la salida que elijas.
+Oye la computadora en el teléfono, o el teléfono en la computadora, incluidas las llamadas. Mientras escuchas la computadora, los controles de su reproductor aparecen en la notificación, y puedes silenciar el dispositivo que no estás escuchando. Escuchar el teléfono necesita Android 13 y vincularse una vez con la depuración inalámbrica.
 
 <b>Procesado de voz</b>
 Supresión de ruido, nivel automático, puerta de ruido y ecualizador de tres bandas. Se procesan en la computadora, no en el teléfono.

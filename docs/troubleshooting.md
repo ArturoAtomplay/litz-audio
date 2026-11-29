@@ -81,6 +81,16 @@ Also check that **Mute** is off in the Litz app.
 
 On the home screen, open **Sound from** and pick the output that's actually playing. **Default output** follows whatever the computer is using.
 
+## Listening to the phone doesn't start or stops
+
+Litz starts its capture through the phone's wireless debugging, which only works on Wi-Fi.
+
+- **"Wireless debugging needs a Wi-Fi network you allow"**: connect the phone to Wi-Fi. When Android asks whether to allow wireless debugging on that network, allow it; **Always allow on this network** saves you the question next time.
+- **"Wireless debugging no longer knows Litz"**: Litz was removed from the paired devices. Pair it again from the Listen card.
+- With the developer options off, Litz can't start the capture until you turn them back on.
+
+If Android restarts debugging while you listen, as it may when the USB connection changes, a music app can pause by itself. Litz keeps listening; press play again.
+
 ## The computer hears the phone's speaker
 
 With both the microphone and Listen on, the microphone picks up whatever the phone plays. Headphones fix it. If you don't have any, go to **Settings → Recording mode** and choose **Calls and meetings**, which uses the phone's echo cancellation if it has one.
