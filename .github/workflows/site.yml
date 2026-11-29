@@ -5,6 +5,7 @@ on:
     paths:
       - site/**
       - fastlane/metadata/android/en-US/images/**
+      - fastlane/metadata/android/es-ES/images/**
       - packaging/site.sh
       - .github/workflows/site.yml
   workflow_run:
