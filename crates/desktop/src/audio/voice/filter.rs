@@ -75,6 +75,16 @@ impl Biquad {
         self.z[1] = self.b[2] * x - self.a[1] * y;
         y as f32
     }
+    #[cfg(test)]
+    pub(super) fn designed_db(&self, hz: f64) -> f64 {
+        let omega = std::f64::consts::TAU * hz / 48000.0;
+        let gain = |c: [f64; 3]| {
+            let re = c[0] + c[1] * omega.cos() + c[2] * (2.0 * omega).cos();
+            let im = c[1] * omega.sin() + c[2] * (2.0 * omega).sin();
+            re.hypot(im)
+        };
+        20.0 * (gain(self.b) / gain([1.0, self.a[0], self.a[1]])).log10()
+    }
 }
 
 pub(super) fn equalizer(db: [i8; 3]) -> [Biquad; 3] {

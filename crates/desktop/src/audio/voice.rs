@@ -3,6 +3,7 @@ mod audit;
 mod filter;
 mod gate;
 mod level;
+mod limiter;
 mod periodicity;
 mod pipeline;
 mod suppression;

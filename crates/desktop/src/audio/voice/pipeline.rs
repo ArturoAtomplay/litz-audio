@@ -1,6 +1,7 @@
 use super::filter::{Biquad, HIGH_PASS_HZ, equalizer};
 use super::gate::Gate;
 use super::level::Level;
+use super::limiter::Limiter;
 use super::periodicity::periodicity;
 use super::suppression;
 use super::worker::Result;
@@ -11,6 +12,7 @@ pub(super) struct Pipeline {
     noise: suppression::Processor,
     eq: [Biquad; 3],
     pub(super) level: Level,
+    limiter: Limiter,
     gate: Gate,
     // Input of the previous frame; periodicity is measured pre-denoiser
     // because DeepFilterNet can suppress voiced vowels it misclassifies as noise.
@@ -39,6 +41,7 @@ impl Pipeline {
         self.noise.reset(settings.suppression)?;
         self.eq = equalizer(settings.eq_db);
         self.level = Level::new(settings.auto_level);
+        self.limiter = Limiter::default();
         self.gate = Gate::default();
         self.previous_input = [0.0; FRAME];
         Ok(())
@@ -52,6 +55,7 @@ impl Pipeline {
             noise: suppression::Processor::try_new(settings.suppression)?,
             eq: equalizer(settings.eq_db),
             level: Level::new(settings.auto_level),
+            limiter: Limiter::default(),
             gate: Gate::default(),
             previous_input: [0.0; FRAME],
         })
@@ -97,6 +101,9 @@ impl Pipeline {
             }
         }
         self.level.process(samples, p);
+        for sample in samples.iter_mut() {
+            *sample = self.limiter.process(*sample);
+        }
         self.gate
             .process(samples, &input, self.settings.input_sensitivity, p);
         self.previous_input = input;
@@ -133,6 +140,8 @@ mod tests {
         let mut speech: [f32; FRAME] = tone(0);
         pipeline.process(&mut speech).unwrap();
         let mut speech = tone(1);
+        pipeline.process(&mut speech).unwrap();
+        let mut speech = tone(2);
         pipeline.process(&mut speech).unwrap();
         let rms = (speech.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
         assert!(rms > 0.06);

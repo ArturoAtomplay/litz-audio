@@ -29,16 +29,15 @@ impl Voice {
     fn warm(
         settings: VoiceSettings,
         history: VecDeque<[f32; FRAME]>,
-        previous_level: Option<(f32, f32)>,
+        previous_level: Option<f32>,
     ) -> Result<Self> {
         let warmed_at = (!history.is_empty()).then(Instant::now);
         let mut pipeline = Pipeline::try_new(settings)?;
         for mut frame in history {
             pipeline.process(&mut frame)?;
         }
-        if let Some((gain_db, limiter)) = previous_level {
+        if let Some(gain_db) = previous_level {
             pipeline.level.gain_db = gain_db;
-            pipeline.level.limiter = limiter;
         }
         Ok(Self {
             pipeline,
@@ -59,10 +58,9 @@ impl Voice {
             self.pipeline.reset(job.settings)?;
             self.generation = job.generation;
         } else if obsolete_history {
-            let (gain_db, limiter) = (self.pipeline.level.gain_db, self.pipeline.level.limiter);
+            let gain_db = self.pipeline.level.gain_db;
             self.pipeline.reset(job.settings)?;
             self.pipeline.level.gain_db = gain_db;
-            self.pipeline.level.limiter = limiter;
         }
         if job.at.elapsed() > Duration::from_millis(20) {
             return Err("Voice processing deadline missed".into());
@@ -133,13 +131,13 @@ impl Worker {
     pub fn history(&self) -> VecDeque<[f32; FRAME]> {
         self.history.clone()
     }
-    pub fn level(&self) -> Option<(f32, f32)> {
-        self.level.map(|level| (level.gain_db, level.limiter))
+    pub fn level(&self) -> Option<f32> {
+        self.level.map(|level| level.gain_db)
     }
     pub fn warm(
         settings: VoiceSettings,
         history: VecDeque<[f32; FRAME]>,
-        previous_level: Option<(f32, f32)>,
+        previous_level: Option<f32>,
     ) -> Result<Self> {
         let retained_history = history.clone();
         let (tx, input) = mpsc::sync_channel::<Job>(1);
@@ -179,10 +177,9 @@ impl Worker {
             restarting: None,
             last_output: None,
             transition: false,
-            level: previous_level.map(|(gain_db, limiter)| {
+            level: previous_level.map(|gain_db| {
                 let mut level = Level::new(settings.auto_level);
                 level.gain_db = gain_db;
-                level.limiter = limiter;
                 level
             }),
         })
@@ -322,7 +319,6 @@ mod tests {
         assert_eq!(invalid, [0.0; FRAME]);
         let mut level = Level::new(true);
         level.gain_db = 18.0;
-        level.limiter = 0.5;
         worker.level = Some(level);
         worker.reset().unwrap();
         assert!(worker.level().is_none());
@@ -381,7 +377,7 @@ mod tests {
         }
         assert_eq!(old.history().len(), 20);
         let previous_level = old.level().unwrap();
-        assert!(previous_level.0 > 0.0);
+        assert!(previous_level > 0.0);
         let settings = VoiceSettings {
             auto_level: true,
             ..Default::default()

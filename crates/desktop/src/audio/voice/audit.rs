@@ -1,5 +1,6 @@
 //! Reproducible offline quality/performance audit. Run in release, serially.
-use super::filter::{Biquad, HIGH_PASS_HZ};
+use super::filter::{Biquad, HIGH_PASS_HZ, equalizer};
+use super::limiter::LOOKAHEAD;
 use super::pipeline::Pipeline;
 use super::suppression;
 use litz_core::protocol::{FRAME, Suppression, VoiceSettings};
@@ -112,7 +113,7 @@ fn speech_quality_matrix() {
                     Suppression::None => 0,
                     Suppression::Rnnoise => FRAME,
                     Suppression::DeepFilterNet => 3 * FRAME,
-                };
+                } + if settings.enabled() { LOOKAHEAD } else { 0 };
                 let label = format!("{scenario}-{algorithm:?}-level{level}");
                 wav(&directory.join(format!("{label}.wav")), &output);
                 let mut high_pass = Biquad::high_pass(HIGH_PASS_HZ);
@@ -211,6 +212,70 @@ fn compare_deepfilter_attenuation_on_speech() {
                 "DFN noise={noise} attenuation={attenuation} aligned_snr={:.3}",
                 score(&clean, &output, 3 * FRAME)
             );
+        }
+    }
+}
+
+/// Real speech over white noise of `noise_rms`, with the clean speech.
+fn speech_in_noise(noise_rms: f32) -> (Vec<f32>, Vec<f32>) {
+    let mut clean = vec![0.0; 48000];
+    clean.extend_from_slice(&speech());
+    clean.resize((clean.len() / FRAME + 101) * FRAME, 0.0);
+    let mut seed = 73u32;
+    let input = clean
+        .iter()
+        .map(|x| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            x + seed as i32 as f32 / i32::MAX as f32 * noise_rms * 3f32.sqrt()
+        })
+        .collect();
+    (clean, input)
+}
+
+#[test]
+fn eq_on_real_speech_matches_the_designed_curve_without_distortion() {
+    let bin = |signal: &[f32], hz: f64| {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (n, s) in signal.iter().enumerate() {
+            let phase = std::f64::consts::TAU * hz * n as f64 / 48000.0;
+            re += f64::from(*s) * phase.cos();
+            im -= f64::from(*s) * phase.sin();
+        }
+        re.hypot(im)
+    };
+    let (_, input) = speech_in_noise(1e-4);
+    for eq_db in [[6, -6, 6], [-12, 12, -12], [12, -12, 12]] {
+        let settings = VoiceSettings {
+            eq_db,
+            ..Default::default()
+        };
+        let (output, _) = process(settings, &input);
+        assert!(output.iter().all(|x| x.abs() <= 0.95 + 1e-6));
+        let mut high_pass = Biquad::high_pass(HIGH_PASS_HZ);
+        let mut bands = equalizer(eq_db);
+        let overloads = input.iter().any(|x| {
+            let mut y = high_pass.process(*x);
+            for band in &mut bands {
+                y = band.process(y);
+            }
+            y.abs() > 0.95
+        });
+        for hz in [100.0, 200.0, 500.0, 1200.0, 3000.0, 8000.0, 12000.0] {
+            let designed = Biquad::high_pass(HIGH_PASS_HZ).designed_db(hz)
+                + equalizer(eq_db)
+                    .iter()
+                    .map(|filter| filter.designed_db(hz))
+                    .sum::<f64>();
+            let measured = 20.0 * (bin(&output, hz) / bin(&input, hz)).log10();
+            let error = measured - designed;
+            if overloads {
+                assert!(
+                    error < 2.5,
+                    "{eq_db:?} at {hz} Hz: limiting added {error:.2} dB of distortion"
+                );
+            } else {
+                assert!(error.abs() < 0.3, "{eq_db:?} at {hz} Hz: {error:.2} dB off");
+            }
         }
     }
 }

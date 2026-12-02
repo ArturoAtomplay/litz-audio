@@ -11,7 +11,7 @@ const COMPRESSOR_ATTACK: f32 = 1.0 / 240.0;
 const COMPRESSOR_RELEASE: f32 = 1.0 / 7200.0;
 
 /// Bounded RMS level adaptation, a compressor for what it is too slow to
-/// follow, and a sample-peak envelope limiter. Gain rises slowly on periodic
+/// follow; the pipeline's limiter catches the rest. Gain rises slowly on periodic
 /// voiced input; non-voiced noise cannot pump it, and the compressor only
 /// lowers loud passages.
 #[derive(Clone, Copy)]
@@ -20,7 +20,6 @@ pub(super) struct Level {
     pub(super) gain_db: f32,
     power: f32,
     compressor: f32,
-    pub(super) limiter: f32,
     inactive_frames: u16,
 }
 impl Level {
@@ -30,7 +29,6 @@ impl Level {
             gain_db: 0.0,
             power: 0.0,
             compressor: 1.0,
-            limiter: 1.0,
             inactive_frames: 0,
         }
     }
@@ -71,10 +69,7 @@ impl Level {
                 COMPRESSOR_RELEASE
             };
             self.compressor += (target - self.compressor) * rate;
-            let x = x * self.compressor;
-            let required = (0.95 / x.abs().max(0.95)).min(1.0);
-            self.limiter = required.min(self.limiter + (1.0 - self.limiter) * 0.0002);
-            *sample = x * self.limiter;
+            *sample = x * self.compressor;
         }
     }
 }
@@ -118,9 +113,6 @@ mod tests {
             level.process(&mut frame, 0.8);
         }
         assert!(level.gain_db <= 18.0);
-        let mut loud = [16.0; FRAME];
-        level.process(&mut loud, 0.0);
-        assert!(loud.iter().all(|v| v.abs() <= 0.951));
     }
     #[test]
     fn compressor_lowers_only_loud_passages_with_automatic_level() {
