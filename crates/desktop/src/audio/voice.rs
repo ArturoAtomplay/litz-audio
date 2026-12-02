@@ -1,7 +1,17 @@
 #[cfg(test)]
 mod audit;
+mod filter;
+mod gate;
+mod level;
+mod periodicity;
+mod pipeline;
 mod suppression;
 mod worker;
 
 pub use suppression::deep_filter_model;
 pub use worker::Worker;
+
+const _: () = assert!(
+    litz_core::pcm::RATE == 48_000,
+    "the time constants and filters of the voice effects are designed at 48 kHz"
+);
