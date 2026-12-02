@@ -60,7 +60,7 @@ impl Processor {
                     params,
                     &df::tract::RuntimeParams::default_with_ch(1)
                         .with_atten_lim(24.0)
-                        .with_thresholds(-15.0, 35.0, 35.0),
+                        .with_thresholds(-12.0, 35.0, 35.0),
                 )
                 .map_err(|e| format!("DeepFilterNet initialization: {e:#}"))?;
                 if model.hop_size != FRAME {
