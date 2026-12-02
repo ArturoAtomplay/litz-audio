@@ -1208,7 +1208,7 @@ dependencies = [
 
 [[package]]
 name = "litz-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "audioadapter-buffers",
  "bytes",
@@ -1228,7 +1228,7 @@ dependencies = [
 
 [[package]]
 name = "litz-phone"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64",
  "curve25519-dalek",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "litzd"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "deep_filter",
  "futures-lite",
@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "uniffi-bindgen"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "uniffi",
 ]
