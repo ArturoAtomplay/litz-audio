@@ -225,7 +225,7 @@ fn automatic_level_brings_real_speech_to_one_level_without_raising_pauses() {
             .log10()
     };
     let speech_end = 48000 + original.len();
-    for scale in [0.1, 0.3, 1.0] {
+    for scale in [0.1, 0.3, 1.0, 3.0] {
         let input: Vec<f32> = original.iter().map(|x| x * scale).collect();
         let (clean, _) = signals(&input, "clean");
         let settings = VoiceSettings {
@@ -235,7 +235,7 @@ fn automatic_level_brings_real_speech_to_one_level_without_raising_pauses() {
         let (output, _) = process(settings, &clean);
         let speech_db = power_db(&output[48000 + 96000..speech_end]);
         assert!(
-            output.iter().all(|x| x.abs() < 0.9),
+            scale > 1.0 || output.iter().all(|x| x.abs() < 0.9),
             "{scale}: reached the limiter"
         );
         assert!((speech_db + 19.0).abs() < 1.5, "{scale}: {speech_db}");

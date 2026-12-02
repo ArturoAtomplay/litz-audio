@@ -4,6 +4,7 @@ use litz_core::protocol::FRAME;
 /// Mean power of speech frames, which puts active speech near -19 dBFS.
 const LEVEL_TARGET_DB: f32 = -16.0;
 const LEVEL_GAIN_MAX_DB: f32 = 30.0;
+const LEVEL_CUT_MAX_DB: f32 = 20.0;
 /// ACX's ceiling for the noise floor of a voice recording.
 const LEVEL_NOISE_MAX_DB: f32 = -60.0;
 // Per 10 ms frame: 20 dB/s up, 30 dB/s down.
@@ -67,7 +68,9 @@ impl Level {
                 Some(noise_db) if self.speech_frames > 0 => {
                     let voice_db = LEVEL_TARGET_DB - 10.0 * self.speech_power.max(1e-12).log10();
                     let noise_db = LEVEL_NOISE_MAX_DB - noise_db;
-                    voice_db.min(noise_db).clamp(0.0, LEVEL_GAIN_MAX_DB)
+                    voice_db
+                        .min(noise_db.max(0.0))
+                        .clamp(-LEVEL_CUT_MAX_DB, LEVEL_GAIN_MAX_DB)
                 }
                 _ => self.gain_db,
             }
