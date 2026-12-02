@@ -4,6 +4,10 @@ use nnnoiseless::DenoiseState;
 use std::path::PathBuf;
 
 const DEEP_FILTER_MODEL: &str = "DeepFilterNet3_onnx.tar.gz";
+// DeepFilterNet's local SNR, -15 to 35 dB, as a speech probability: noise
+// stays below 5 dB, where it reaches 0.5, and most speech frames above.
+const DEEP_FILTER_NOISE_SNR_DB: f32 = -5.0;
+const DEEP_FILTER_SNR_SPAN_DB: f32 = 20.0;
 
 pub fn deep_filter_model() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
@@ -22,6 +26,17 @@ pub fn deep_filter_model() -> Option<PathBuf> {
     .flatten()
     .map(|dir| dir.join(DEEP_FILTER_MODEL))
     .find(|path| path.is_file())
+}
+
+/// Denoises a frame in place and returns the probability that it is speech.
+pub(super) fn rnnoise(state: &mut DenoiseState, samples: &mut [f32; FRAME]) -> f32 {
+    // RNNoise uses signed 16-bit amplitude, represented as floats.
+    let input = samples.map(|sample| sample * 32768.0);
+    let speech = state.process_frame(samples, &input);
+    for sample in samples {
+        *sample /= 32768.0;
+    }
+    speech
 }
 
 pub(super) enum Processor {
@@ -58,28 +73,25 @@ impl Processor {
             }
         })
     }
-    pub fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<()> {
+    /// Denoises in place and returns how likely the input is speech.
+    pub fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<Option<f32>> {
         match self {
-            Self::None => {}
-            Self::Rnnoise(processor) => {
-                // RNNoise uses signed 16-bit amplitude, represented as floats.
-                let input = samples.map(|sample| sample * 32768.0);
-                processor.process_frame(samples, &input);
-                for sample in samples {
-                    *sample /= 32768.0;
-                }
-            }
+            Self::None => Ok(None),
+            Self::Rnnoise(processor) => Ok(Some(rnnoise(processor, samples))),
             Self::DeepFilterNet { active: p, .. } => {
                 let input = *samples;
                 let input = ndarray::ArrayView2::from_shape((1, FRAME), &input)
                     .map_err(|e| e.to_string())?;
                 let output = ndarray::ArrayViewMut2::from_shape((1, FRAME), samples)
                     .map_err(|e| e.to_string())?;
-                p.process(input, output)
+                let snr_db = p
+                    .process(input, output)
                     .map_err(|e| format!("DeepFilterNet processing: {e}"))?;
+                Ok(Some(
+                    ((snr_db - DEEP_FILTER_NOISE_SNR_DB) / DEEP_FILTER_SNR_SPAN_DB).clamp(0.0, 1.0),
+                ))
             }
         }
-        Ok(())
     }
     pub fn reset(&mut self, algorithm: Suppression) -> Result<()> {
         if let Self::DeepFilterNet { active, pristine } = self {

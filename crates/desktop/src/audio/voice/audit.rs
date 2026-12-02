@@ -3,7 +3,7 @@ use super::filter::{Biquad, HIGH_PASS_HZ, equalizer};
 use super::limiter::LOOKAHEAD;
 use super::pipeline::Pipeline;
 use super::suppression;
-use litz_core::protocol::{FRAME, Suppression, VoiceSettings};
+use litz_core::protocol::{FRAME, InputSensitivity, Suppression, VoiceSettings};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
@@ -216,6 +216,41 @@ fn compare_deepfilter_attenuation_on_speech() {
     }
 }
 
+#[test]
+fn automatic_level_brings_real_speech_to_one_level_without_raising_pauses() {
+    let original = speech();
+    let power_db = |x: &[f32]| {
+        10.0 * (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32)
+            .max(1e-12)
+            .log10()
+    };
+    let speech_end = 48000 + original.len();
+    for scale in [0.1, 0.3, 1.0] {
+        let input: Vec<f32> = original.iter().map(|x| x * scale).collect();
+        let (clean, _) = signals(&input, "clean");
+        let settings = VoiceSettings {
+            auto_level: true,
+            ..Default::default()
+        };
+        let (output, _) = process(settings, &clean);
+        let speech_db = power_db(&output[48000 + 96000..speech_end]);
+        assert!(
+            output.iter().all(|x| x.abs() < 0.9),
+            "{scale}: reached the limiter"
+        );
+        assert!((speech_db + 19.0).abs() < 1.5, "{scale}: {speech_db}");
+    }
+    let (_, noisy) = signals(&original, "quiet");
+    let settings = VoiceSettings {
+        suppression: Suppression::Rnnoise,
+        auto_level: true,
+        ..Default::default()
+    };
+    let (output, _) = process(settings, &noisy);
+    let pause_db = power_db(&output[speech_end + 4800..]);
+    assert!(pause_db < -50.0, "{pause_db}");
+}
+
 /// Real speech over white noise of `noise_rms`, with the clean speech.
 fn speech_in_noise(noise_rms: f32) -> (Vec<f32>, Vec<f32>) {
     let mut clean = vec![0.0; 48000];
@@ -230,6 +265,54 @@ fn speech_in_noise(noise_rms: f32) -> (Vec<f32>, Vec<f32>) {
         })
         .collect();
     (clean, input)
+}
+
+#[test]
+fn gate_keeps_every_audible_word_and_mutes_the_room_in_between() {
+    let power = |x: &[f32]| x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32;
+    for noise_db in [-70.0f32, -60.0, -47.0, -37.0] {
+        let noise_rms = 10f32.powf(noise_db / 20.0);
+        let (clean, input) = speech_in_noise(noise_rms);
+        let peak = clean
+            .as_chunks::<FRAME>()
+            .0
+            .iter()
+            .map(|f| power(f))
+            .fold(0.0, f32::max);
+        for sensitivity in [InputSensitivity::Automatic, InputSensitivity::Manual(-40)] {
+            let settings = VoiceSettings {
+                input_sensitivity: sensitivity,
+                ..Default::default()
+            };
+            let (output, _) = process(settings, &input);
+            let audible = match sensitivity {
+                InputSensitivity::Manual(db) => 10f32.powf(f32::from(db) / 10.0),
+                // Words, not the breath and room tone before the first one.
+                _ => (noise_rms * noise_rms * 16.0).max(1e-3 * peak),
+            };
+            let frames = clean.as_chunks::<FRAME>().0.len();
+            for i in 0..frames - 2 {
+                let speech = power(&clean[i * FRAME..(i + 1) * FRAME]);
+                if speech < audible {
+                    continue;
+                }
+                let dry = power(&input[i * FRAME..(i + 1) * FRAME]);
+                let start = (i + 2) * FRAME + LOOKAHEAD;
+                let gated = power(&output[start..start + FRAME]);
+                let kept_db = 10.0 * (gated / dry).log10();
+                assert!(
+                    kept_db > -3.0,
+                    "{noise_db} dB {sensitivity:?}: frame {i} lost {kept_db:.1} dB"
+                );
+            }
+            let opens_on_noise =
+                matches!(sensitivity, InputSensitivity::Manual(db) if f32::from(db) < noise_db);
+            if !opens_on_noise {
+                let pause = power(&output[24000..47000]);
+                assert!(pause < 1e-6, "{noise_db} dB {sensitivity:?}: pause {pause}");
+            }
+        }
+    }
 }
 
 #[test]

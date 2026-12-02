@@ -29,15 +29,15 @@ impl Voice {
     fn warm(
         settings: VoiceSettings,
         history: VecDeque<[f32; FRAME]>,
-        previous_level: Option<f32>,
+        previous_level: Option<Level>,
     ) -> Result<Self> {
         let warmed_at = (!history.is_empty()).then(Instant::now);
         let mut pipeline = Pipeline::try_new(settings)?;
         for mut frame in history {
             pipeline.process(&mut frame)?;
         }
-        if let Some(gain_db) = previous_level {
-            pipeline.level.gain_db = gain_db;
+        if let Some(level) = previous_level {
+            pipeline.level = level.restart(settings.auto_level);
         }
         Ok(Self {
             pipeline,
@@ -47,20 +47,15 @@ impl Voice {
     }
 
     /// Processes the job's samples in place. History older than one frame
-    /// period no longer continues the stream, so it is dropped but the level
-    /// it reached is kept.
+    /// period no longer continues the stream, so it is dropped.
     fn answer(&mut self, job: &mut Job) -> Result<Level> {
         let obsolete_history = self
             .warmed_at
             .take()
             .is_some_and(|at| job.at.saturating_duration_since(at) > Duration::from_millis(20));
-        if job.generation != self.generation {
+        if job.generation != self.generation || obsolete_history {
             self.pipeline.reset(job.settings)?;
             self.generation = job.generation;
-        } else if obsolete_history {
-            let gain_db = self.pipeline.level.gain_db;
-            self.pipeline.reset(job.settings)?;
-            self.pipeline.level.gain_db = gain_db;
         }
         if job.at.elapsed() > Duration::from_millis(20) {
             return Err("Voice processing deadline missed".into());
@@ -85,7 +80,7 @@ pub struct Worker {
     transition: bool,
 }
 impl Worker {
-    /// Call from spawn_blocking before acknowledging a new microphone epoch.
+    #[cfg(test)]
     pub fn try_new(settings: VoiceSettings) -> Result<Self> {
         Self::warm(settings, VecDeque::new(), None)
     }
@@ -123,7 +118,6 @@ impl Worker {
     pub fn configure(&mut self, settings: VoiceSettings) {
         if self.settings.enabled() != settings.enabled() {
             self.generation = self.generation.wrapping_add(1);
-            self.level = None;
             self.transition = true;
         }
         self.settings = settings;
@@ -131,13 +125,14 @@ impl Worker {
     pub fn history(&self) -> VecDeque<[f32; FRAME]> {
         self.history.clone()
     }
-    pub fn level(&self) -> Option<f32> {
-        self.level.map(|level| level.gain_db)
+    pub fn level(&self) -> Option<Level> {
+        self.level
     }
+    /// Call from spawn_blocking before acknowledging a new microphone epoch.
     pub fn warm(
         settings: VoiceSettings,
         history: VecDeque<[f32; FRAME]>,
-        previous_level: Option<f32>,
+        previous_level: Option<Level>,
     ) -> Result<Self> {
         let retained_history = history.clone();
         let (tx, input) = mpsc::sync_channel::<Job>(1);
@@ -177,16 +172,11 @@ impl Worker {
             restarting: None,
             last_output: None,
             transition: false,
-            level: previous_level.map(|gain_db| {
-                let mut level = Level::new(settings.auto_level);
-                level.gain_db = gain_db;
-                level
-            }),
+            level: previous_level.map(|level| level.restart(settings.auto_level)),
         })
     }
     pub fn reset(&mut self) -> Result<()> {
         self.history.clear();
-        self.level = None;
         self.last_output = None;
         self.transition = false;
         if let Some(restarting) = self.restarting.take() {
@@ -312,7 +302,7 @@ impl Drop for Worker {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn bypass_sanitizes_invalid_pcm_and_reset_forgets_gain() {
+    async fn bypass_sanitizes_invalid_pcm_and_reset_keeps_the_learned_level() {
         let mut worker = Worker::try_new(VoiceSettings::default()).unwrap();
         let mut invalid = [f32::NAN; FRAME];
         worker.process(&mut invalid).await.unwrap();
@@ -321,7 +311,7 @@ mod tests {
         level.gain_db = 18.0;
         worker.level = Some(level);
         worker.reset().unwrap();
-        assert!(worker.level().is_none());
+        assert_eq!(worker.level(), Some(level));
         assert!(worker.history().is_empty());
     }
     #[tokio::test]
@@ -368,6 +358,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
+        old.process(&mut [0.0; FRAME]).await.unwrap();
         for _ in 0..25 {
             let mut voice = std::array::from_fn(|i| {
                 let phase = i as f32 * std::f32::consts::TAU * 200.0 / 48000.0;
@@ -376,14 +367,15 @@ mod tests {
             old.process(&mut voice).await.unwrap();
         }
         assert_eq!(old.history().len(), 20);
-        let previous_level = old.level().unwrap();
-        assert!(previous_level > 0.0);
+        let mut previous_level = old.level().unwrap();
+        previous_level.gain_db = 18.0;
+        old.level = Some(previous_level);
         let settings = VoiceSettings {
             auto_level: true,
             ..Default::default()
         };
         let mut next = Worker::warm(settings, old.history(), old.level()).unwrap();
-        assert_eq!(next.level().unwrap(), previous_level);
+        assert_eq!(next.level().unwrap(), previous_level.restart(true));
         tokio::task::spawn_blocking(move || drop(old));
         let mut frame = [0.1; FRAME];
         next.process(&mut frame).await.unwrap();

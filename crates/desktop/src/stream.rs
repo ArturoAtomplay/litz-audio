@@ -1,5 +1,5 @@
 use crate::audio::hold::{Hold, Muting, OutputMute};
-use crate::audio::voice::Worker;
+use crate::audio::voice::{Level, Worker};
 use crate::log::{info, warning};
 use crate::media::Media;
 use crate::pairing::Hub;
@@ -170,6 +170,8 @@ struct Streaming<'a> {
     hub: &'a Arc<Hub>,
     session: Session,
     voice: Option<Worker>,
+    /// The talker's level from the last microphone run, to start the next one.
+    voice_level: Option<Level>,
     receiver: Option<Receiver>,
     encoder: Option<Encoder>,
     mic: MicBlock,
@@ -229,6 +231,7 @@ impl<'a> Streaming<'a> {
             ports,
             hub,
             voice: None,
+            voice_level: None,
             receiver: None,
             encoder: None,
             mic: MicBlock::default(),
@@ -780,10 +783,13 @@ impl<'a> Streaming<'a> {
                 warning!("saved noise suppression is not installed; starting without it");
                 settings.suppression = litz_core::protocol::Suppression::None;
             }
+            let level = self.voice_level;
             self.mic_start = Some(MicStart {
                 request_id,
                 config,
-                worker: tokio::task::spawn_blocking(move || Worker::try_new(settings)),
+                worker: tokio::task::spawn_blocking(move || {
+                    Worker::warm(settings, std::collections::VecDeque::new(), level)
+                }),
             });
             return Ok(None);
         }
@@ -872,6 +878,9 @@ impl<'a> Streaming<'a> {
         self.session.stop(stream);
         match stream {
             Stream::Mic => {
+                if let Some(level) = self.voice.as_ref().and_then(Worker::level) {
+                    self.voice_level = Some(level);
+                }
                 retire(self.voice.take());
                 self.receiver = None;
                 self.mic.clear();

@@ -4,11 +4,12 @@ mod filter;
 mod gate;
 mod level;
 mod limiter;
-mod periodicity;
+mod noise_floor;
 mod pipeline;
 mod suppression;
 mod worker;
 
+pub use level::Level;
 pub use suppression::deep_filter_model;
 pub use worker::Worker;
 
