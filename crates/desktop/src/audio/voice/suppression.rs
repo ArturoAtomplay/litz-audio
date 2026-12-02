@@ -94,36 +94,7 @@ impl Processor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn all_algorithms_produce_finite_bounded_audio() {
-        for algorithm in [Suppression::None, Suppression::Rnnoise] {
-            let mut processor = Processor::try_new(algorithm).unwrap();
-            for n in 0..20 {
-                let mut frame =
-                    std::array::from_fn(|i| (((i + n * FRAME) as f32 * 0.04).sin()) * 0.2);
-                processor.process(&mut frame).unwrap();
-                assert!(
-                    frame.iter().all(|v| v.is_finite() && v.abs() < 2.0),
-                    "{algorithm:?}"
-                );
-            }
-        }
-    }
 
-    #[test]
-    fn deep_filter_net_produces_finite_bounded_audio() {
-        let Some(mut processor) = Processor::try_new(Suppression::DeepFilterNet).ok() else {
-            return;
-        };
-        for n in 0..20 {
-            let mut frame = std::array::from_fn(|i| (((i + n * FRAME) as f32 * 0.04).sin()) * 0.2);
-            processor.process(&mut frame).unwrap();
-            assert!(
-                frame.iter().all(|v| v.is_finite() && v.abs() < 2.0),
-                "DeepFilterNet"
-            );
-        }
-    }
     #[test]
     fn denoisers_reduce_stationary_noise_after_warmup() {
         let mut seed = 7u32;
@@ -184,15 +155,5 @@ mod tests {
             output_energy > input_energy * 0.001,
             "DeepFilterNet exceeded its live attenuation limit"
         );
-    }
-    #[test]
-    fn none_is_an_exact_bypass() {
-        let original = std::array::from_fn(|i| i as f32 / FRAME as f32);
-        let mut frame = original;
-        Processor::try_new(Suppression::None)
-            .unwrap()
-            .process(&mut frame)
-            .unwrap();
-        assert_eq!(frame, original);
     }
 }

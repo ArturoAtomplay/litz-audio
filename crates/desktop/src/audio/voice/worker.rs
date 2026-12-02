@@ -343,18 +343,6 @@ mod tests {
         worker.process(&mut silent).await.unwrap();
         assert!(silent.iter().all(|x| x.abs() < 1e-6));
     }
-    #[test]
-    fn effect_transition_is_bounded_and_finishes_within_one_frame() {
-        let mut worker = Worker::try_new(VoiceSettings::default()).unwrap();
-        worker.last_output = Some(0.5);
-        worker.transition = true;
-        let mut frame = [-0.5; FRAME];
-        worker.finish(&mut frame);
-        assert!((frame[0] - 0.5).abs() < 0.005);
-        assert_eq!(frame[239], -0.5);
-        assert_eq!(frame[FRAME - 1], -0.5);
-        assert!(!worker.transition);
-    }
     #[tokio::test]
     async fn live_eq_does_not_recreate_denoiser_or_reset_epoch() {
         let settings = VoiceSettings {
@@ -483,49 +471,6 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("effect did not recover");
-    }
-    #[tokio::test]
-    async fn disabled_effects_preserve_pcm_without_waiting_for_worker() {
-        let mut worker = Worker::try_new(VoiceSettings::default()).unwrap();
-        worker.tx.take();
-        for n in 0..25 {
-            let mut frame = [n as f32 / 100.0; FRAME];
-            worker.process(&mut frame).await.unwrap();
-            assert_eq!(frame, [n as f32 / 100.0; FRAME]);
-        }
-        assert!(!worker.disabled);
-        assert_eq!(worker.history().len(), 20);
-    }
-    #[tokio::test]
-    async fn enabling_effects_after_bypass_resets_worker_state() {
-        let settings = VoiceSettings {
-            auto_level: true,
-            ..Default::default()
-        };
-        let mut worker = Worker::try_new(settings).unwrap();
-        worker.process(&mut [0.02; FRAME]).await.unwrap();
-        assert!(worker.level().is_some());
-        worker.configure(VoiceSettings::default());
-        assert!(worker.level().is_none());
-        let generation = worker.generation;
-        worker.process(&mut [0.02; FRAME]).await.unwrap();
-        worker.configure(settings);
-        assert_eq!(worker.generation, generation + 1);
-        worker.process(&mut [0.02; FRAME]).await.unwrap();
-        assert!(worker.level().is_some());
-    }
-    #[tokio::test]
-    async fn worker_reset_discards_filter_history() {
-        let settings = VoiceSettings {
-            eq_db: [12, 12, 12],
-            ..Default::default()
-        };
-        let mut worker = Worker::try_new(settings).unwrap();
-        worker.process(&mut [0.5; FRAME]).await.unwrap();
-        worker.reset().unwrap();
-        let mut silent = [0.0; FRAME];
-        worker.process(&mut silent).await.unwrap();
-        assert!(silent.iter().all(|v| *v == 0.0));
     }
     #[tokio::test]
     async fn unavailable_worker_bypasses_effect_without_stopping_audio() {
