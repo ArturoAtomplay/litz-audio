@@ -12,20 +12,24 @@ const _: () = assert!(
     FRAME.is_multiple_of(CHUNK),
     "a frame renders as whole chunks"
 );
-const SLOTS: usize = 16;
+const SLOTS: usize = 64;
 const RATE: f64 = crate::pcm::RATE as f64;
 const FRAME_SECONDS: f64 = FRAME as f64 / RATE;
 const INITIAL_DELAY: f64 = 0.010;
 const MARGIN: f64 = 0.003;
 const WINDOW: f64 = 2.0;
+const HISTORY: usize = 4;
 const STRETCH: f64 = 0.005;
-const SKIP_SURPLUS: f64 = 0.040;
+const QUIET: f32 = 0.03;
+const PEAK_DECAY: f32 = 0.9995;
+const CROSSFADE: usize = 240;
 const STALL: f64 = 0.080;
 
 struct Slot {
     sequence: u32,
     len: usize,
-    /// Arrival time, or the time it was needed if it was concealed as lost.
+    /// Arrival time; for a packet concealed as lost, the time it was needed
+    /// less the receiver's offset then.
     arrival: f64,
     missed: bool,
     data: [u8; MAX_DATAGRAM - HEADER],
@@ -34,11 +38,15 @@ struct Slot {
 /// Adaptive jitter buffer with clock-drift correction.
 ///
 /// Slack is the time from a packet's arrival until its audio is needed; late
-/// packets report negative slack. Every window, the minimum slack over the
-/// last two windows, less the consumer quantum and MARGIN, is delay that can
-/// be removed (or must be added) by resampling 0.5% faster or slower. A packet
-/// missing while nothing newer has arrived is concealed and still awaited, so
-/// a sender that pauses resumes where it stopped instead of arriving late.
+/// packets report negative slack. The minimum slack of each window is kept
+/// for HISTORY windows, so a network that stalls now and then keeps the delay
+/// it needs. The lowest of them, less the consumer quantum and MARGIN, is
+/// delay that can be removed (or must be added): by dropping quiet frames, and
+/// otherwise by resampling 0.5% faster or slower. A packet missing while
+/// nothing newer has arrived is concealed and still awaited, so audio held up
+/// by a Wi-Fi stall is played late instead of lost, and a sender that pauses
+/// resumes where it stopped. After STALL without packets, concealment is
+/// silence.
 pub struct Receiver {
     config: Config,
     slots: [Slot; SLOTS],
@@ -57,8 +65,14 @@ pub struct Receiver {
     latest_timestamp: u64,
     last_arrival: f64,
     window_start: f64,
+    /// Slack history and the current window's minimum, stored less `offset`.
+    history: [f64; HISTORY],
+    recorded: usize,
     window_min: f64,
-    previous_min: f64,
+    /// Delay added to the playout timeline since the last clear, so that
+    /// slack recorded before a shift compares with slack after it.
+    offset: f64,
+    peak: f32,
     /// Seconds of delay still to remove (positive) or add (negative).
     adjust: f64,
     delay: f64,
@@ -104,8 +118,11 @@ impl Receiver {
             latest_timestamp: 0,
             last_arrival: 0.0,
             window_start: f64::NAN,
+            history: [0.0; HISTORY],
+            recorded: 0,
             window_min: f64::INFINITY,
-            previous_min: f64::INFINITY,
+            offset: 0.0,
+            peak: 0.0,
             adjust: 0.0,
             delay: INITIAL_DELAY,
             late: 0,
@@ -208,54 +225,42 @@ impl Receiver {
         self.rate = 1.0;
         self.ratio = 1.0;
         self.window_start = f64::NAN;
+        self.recorded = 0;
         self.window_min = f64::INFINITY;
-        self.previous_min = f64::INFINITY;
+        self.offset = 0.0;
+        self.peak = 0.0;
         self.adjust = 0.0;
         self.asrc.reset();
         self.decoder.reset();
     }
 
-    fn restart_window(&mut self, now: f64) {
-        self.window_start = now;
-        self.window_min = f64::INFINITY;
-        self.previous_min = f64::INFINITY;
-    }
-
     fn evaluate(&mut self, now: f64) {
-        if self.window_start.is_nan() || self.adjust != 0.0 {
-            self.restart_window(now);
+        if self.window_start.is_nan() {
+            self.window_start = now;
             return;
         }
         if now - self.window_start < WINDOW {
             return;
         }
-        let complete = self.previous_min.is_finite();
-        let slack = self.window_min.min(self.previous_min);
-        self.previous_min = self.window_min;
-        self.window_min = f64::INFINITY;
         self.window_start = now;
-        if !complete {
+        if self.window_min.is_finite() {
+            self.history[self.recorded % HISTORY] =
+                std::mem::replace(&mut self.window_min, f64::INFINITY);
+            self.recorded += 1;
+        }
+        if self.recorded < 2 || self.adjust != 0.0 {
             return;
         }
+        let slack = self.history[..self.recorded.min(HISTORY)]
+            .iter()
+            .fold(f64::INFINITY, |lowest, &slack| lowest.min(slack))
+            + self.offset;
         // The consumer pulls a whole quantum at once, so decoding can happen
         // up to one quantum before the audio is needed.
         let floor = self.render_quantum as f64 / RATE + MARGIN;
-        let mut surplus = slack - floor;
-        if surplus >= SKIP_SURPLUS {
-            while surplus > FRAME_SECONDS + floor {
-                let Some((seq, ts)) = self.next else { break };
-                let slot = &mut self.slots[seq as usize % SLOTS];
-                if slot.len == 0 || slot.sequence != seq {
-                    break;
-                }
-                slot.len = 0;
-                self.next = Some((seq.wrapping_add(1), ts.wrapping_add(FRAME as u64)));
-                surplus -= FRAME_SECONDS;
-            }
-        }
+        let surplus = slack - floor;
         if surplus.abs() >= 0.001 {
             self.adjust = surplus.max(-FRAME_SECONDS);
-            self.restart_window(now);
         }
     }
 
@@ -274,26 +279,66 @@ impl Receiver {
             }
             let slack = needed_at - slot.arrival;
             slot.len = 0;
-            self.window_min = self.window_min.min(slack);
+            let level = (dest.iter().map(|s| s * s).sum::<f32>() / dest.len() as f32).sqrt();
+            self.window_min = self.window_min.min(slack - self.offset);
             self.delay += 0.05 * (slack - self.delay);
             self.holding = false;
             self.next = advance;
+            self.peak = level.max(self.peak * PEAK_DECAY);
+            let following = seq.wrapping_add(1);
+            let after = &mut self.slots[following as usize % SLOTS];
+            if self.adjust >= FRAME_SECONDS
+                && level <= self.peak * QUIET
+                && after.len != 0
+                && after.sequence == following
+            {
+                let mut joined = [0.0; FRAME * 2];
+                let joined = &mut joined[..FRAME * channels];
+                if self
+                    .decoder
+                    .decode(&after.data[..after.len], joined)
+                    .is_err()
+                {
+                    self.concealed += 1;
+                    self.decoder.decode(&[], joined)?;
+                }
+                let slack = needed_at - after.arrival;
+                after.len = 0;
+                for (i, (out, new)) in dest.iter_mut().zip(joined.iter()).enumerate() {
+                    let weight = ((i / channels) as f32 + 1.0) / (CROSSFADE + 1) as f32;
+                    *out = if weight < 1.0 {
+                        *out * (1.0 - weight) + new * weight
+                    } else {
+                        *new
+                    };
+                }
+                self.next = Some((following.wrapping_add(1), ts.wrapping_add(2 * FRAME as u64)));
+                self.adjust -= FRAME_SECONDS;
+                self.offset -= FRAME_SECONDS;
+                self.window_min = self.window_min.min(slack - self.offset);
+            }
         } else if newer {
             slot.sequence = seq;
-            slot.arrival = needed_at;
+            slot.arrival = needed_at - self.offset;
             slot.missed = true;
             self.next = advance;
             if std::mem::take(&mut self.holding) {
+                // The first frame concealed while holding stood in for this one.
+                self.offset -= FRAME_SECONDS;
                 return Ok(());
             }
             self.concealed += 1;
             self.decoder.decode(&[], dest)?;
         } else {
-            self.concealed += 1;
-            self.decoder.decode(&[], dest)?;
+            if now - self.last_arrival > STALL {
+                dest.fill(0.0);
+            } else {
+                self.concealed += 1;
+                self.decoder.decode(&[], dest)?;
+            }
+            self.offset += FRAME_SECONDS;
             if !std::mem::replace(&mut self.holding, true) {
                 self.adjust = self.adjust.min(0.0);
-                self.restart_window(now);
             }
         }
         self.pcm_frames += FRAME;
@@ -306,12 +351,6 @@ impl Receiver {
             return Err("destination chunk");
         }
         if self.next.is_none() || now < self.first_deadline {
-            out.fill(0.0);
-            return Ok(());
-        }
-        if now - self.last_arrival > STALL {
-            self.clear();
-            self.last_arrival = now;
             out.fill(0.0);
             return Ok(());
         }
@@ -349,6 +388,7 @@ impl Receiver {
             .copy_within(used * channels..self.pcm_frames * channels, 0);
         self.pcm_frames -= used;
         let removed = (used as f64 - CHUNK as f64 * self.rate) / RATE;
+        self.offset -= removed;
         if self.adjust > 0.0 {
             self.adjust = (self.adjust - removed).max(0.0);
         } else if self.adjust < 0.0 {
@@ -365,9 +405,36 @@ mod tests {
     use crate::protocol::Stream;
     use std::num::NonZeroU32;
 
-    /// Streams stereo packets into device callbacks of `quantum` frames.
-    /// `delay(seq)` is extra network delay; `None` drops the packet.
-    fn run(seconds: f64, quantum: usize, ppm: f64, delay: impl Fn(u32) -> Option<f64>) -> Receiver {
+    fn tone(n: usize) -> f32 {
+        (n as f32 * 0.03).sin() * 0.2
+    }
+
+    /// The tone in 250 ms bursts every 400 ms, like speech with its pauses.
+    fn speech(n: usize) -> f32 {
+        if n / FRAME % 40 < 25 { tone(n) } else { 0.0 }
+    }
+
+    /// Wi-Fi holds back what is sent during a stall and delivers it at once
+    /// when the stall ends.
+    fn stall(seq: u32, at: f64, length: f64) -> f64 {
+        let sent = seq as f64 * FRAME_SECONDS;
+        if (at..at + length).contains(&sent) {
+            at + length - sent
+        } else {
+            0.0
+        }
+    }
+
+    /// Streams `signal(sample)` as stereo packets into device callbacks of
+    /// `quantum` frames, and returns the receiver with the left channel it
+    /// rendered. `delay(seq)` is extra network delay; `None` drops the packet.
+    fn run(
+        seconds: f64,
+        quantum: usize,
+        ppm: f64,
+        signal: impl Fn(usize) -> f32,
+        delay: impl Fn(u32) -> Option<f64>,
+    ) -> (Receiver, Vec<f32>) {
         let config = Config {
             stream: Stream::Playback,
             epoch: NonZeroU32::MIN,
@@ -382,14 +449,14 @@ mod tests {
         arrivals.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut packet = [0; MAX_DATAGRAM];
         let mut out = [0.0; CHUNK * 2];
+        let mut heard = Vec::new();
         let (mut next, mut queued) = (0, 0);
         let callback = quantum as f64 / RATE;
         for step in 0..(seconds / callback) as usize {
             let now = step as f64 * callback;
             while let Some(&(arrival, seq)) = arrivals.get(next).filter(|a| a.0 <= now) {
-                let pcm: [f32; FRAME * 2] = std::array::from_fn(|i| {
-                    ((seq as usize * FRAME + i / 2) as f32 * 0.03).sin() * 0.2
-                });
+                let pcm: [f32; FRAME * 2] =
+                    std::array::from_fn(|i| signal(seq as usize * FRAME + i / 2));
                 let size = encoder.encode(&pcm, &mut packet, MAX_DATAGRAM).unwrap();
                 Header {
                     config,
@@ -404,17 +471,18 @@ mod tests {
             while queued < quantum {
                 receiver.render(now, &mut out).unwrap();
                 assert!(out.iter().all(|s| s.is_finite()));
+                heard.extend(out.as_chunks::<2>().0.iter().map(|frame| frame[0]));
                 queued += CHUNK;
             }
             queued -= quantum;
         }
-        receiver
+        (receiver, heard)
     }
 
     #[test]
     fn clean_network_settles_near_the_device_quantum() {
         for quantum in [96, 192, 1024, 2048] {
-            let r = run(15.0, quantum, 0.0, |seq| {
+            let (r, _) = run(15.0, quantum, 0.0, tone, |seq| {
                 Some((seq as f64 * 0.37).sin().abs() * 0.001)
             });
             let floor = quantum as f64 / 48.0;
@@ -428,21 +496,75 @@ mod tests {
     }
 
     #[test]
-    fn wifi_stalls_play_late_audio_and_drain_afterwards() {
-        let r = run(25.0, 192, 0.0, |seq| {
-            let sent = seq as f64 * FRAME_SECONDS + 0.002;
-            let stall = |at: f64, length: f64| (at + length - sent).clamp(0.0, length);
-            Some(stall(1.0, 0.015).max(stall(5.0, 0.060)))
+    fn wifi_stalls_play_late_audio_without_a_reset() {
+        for length in [0.100, 0.300] {
+            let (r, _) = run(80.0, 256, 0.0, speech, |seq| Some(stall(seq, 5.0, length)));
+            let held = (length / FRAME_SECONDS) as u64;
+            assert_eq!(r.resets, 0, "stall={length}");
+            assert_eq!(r.generation, 0, "stall={length}");
+            assert!(
+                r.concealed_frames() <= held,
+                "stall={length}: PLC={}",
+                r.concealed_frames()
+            );
+            assert!(
+                r.buffer_ms() < 15.0,
+                "stall={length}: buffer {}",
+                r.buffer_ms()
+            );
+        }
+    }
+
+    #[test]
+    fn a_network_that_stalls_again_keeps_the_delay_it_needs() {
+        let (r, _) = run(40.0, 256, 0.0, tone, |seq| {
+            Some(
+                (0..7)
+                    .map(|n| stall(seq, 5.0 + n as f64 * 5.0, 0.090))
+                    .fold(0.0, f64::max),
+            )
         });
-        assert_eq!(r.resets, 0);
-        assert!(r.concealed_frames() <= 8, "PLC={}", r.concealed_frames());
+        assert!(r.concealed_frames() <= 9, "PLC={}", r.concealed_frames());
+        assert!(r.buffer_ms() > 80.0, "buffer {}", r.buffer_ms());
+    }
+
+    #[test]
+    fn quiet_frames_drain_the_delay_left_by_a_stall() {
+        let delay = |seq| Some(stall(seq, 5.0, 0.200));
+        let (spoken, _) = run(25.0, 256, 0.0, speech, delay);
+        let (steady, _) = run(25.0, 256, 0.0, tone, delay);
+        assert!(
+            spoken.buffer_ms() < 15.0,
+            "speech buffer {}",
+            spoken.buffer_ms()
+        );
+        assert!(
+            steady.buffer_ms() > spoken.buffer_ms() + 50.0,
+            "tone buffer {}",
+            steady.buffer_ms()
+        );
+    }
+
+    #[test]
+    fn draining_through_a_quiet_passage_does_not_click() {
+        let signal = |n: usize| {
+            let amplitude = if n % 480_000 < 24_000 { 0.5 } else { 0.005 };
+            (n as f32 * std::f32::consts::TAU * 317.0 / RATE as f32).sin() * amplitude
+        };
+        let (r, heard) = run(80.0, 256, 0.0, signal, |seq| Some(stall(seq, 5.0, 0.200)));
         assert!(r.buffer_ms() < 15.0, "buffer {}", r.buffer_ms());
+        let largest_step = heard
+            .windows(961)
+            .filter(|window| window.iter().all(|x| x.abs() < 0.01))
+            .map(|window| (window[481] - window[480]).abs())
+            .fold(0.0, f32::max);
+        assert!(largest_step < 0.002, "step {largest_step}");
     }
 
     #[test]
     fn drift_loss_and_reordering_stay_bounded() {
         for ppm in [-500.0, 500.0] {
-            let r = run(120.0, 480, ppm, |seq| match seq {
+            let (r, _) = run(120.0, 480, ppm, tone, |seq| match seq {
                 _ if seq % 503 < 3 => None,
                 _ if seq.is_multiple_of(97) => Some(0.014),
                 _ => Some((seq as f64 * 0.17).sin().abs() * 0.001),
@@ -461,7 +583,7 @@ mod tests {
     #[test]
     fn audio_after_a_source_pause_is_played() {
         for pause in [0.030, 0.050, 0.070] {
-            let r = run(20.0, 192, 0.0, |seq| {
+            let (r, _) = run(20.0, 192, 0.0, tone, |seq| {
                 Some(if seq >= 200 { pause } else { 0.0 })
             });
             assert_eq!(r.resets, 0, "pause={pause}");
@@ -488,8 +610,12 @@ mod tests {
         let mut receiver = Receiver::try_new(config).unwrap();
         let mut out = [1.0; CHUNK * 2];
         receiver.push(&packet[..size], 0.0).unwrap();
-        receiver.render(0.03, &mut out).unwrap();
-        receiver.render(0.12, &mut out).unwrap();
+        for step in 0..100 {
+            receiver
+                .render(step as f64 * CHUNK as f64 / RATE, &mut out)
+                .unwrap();
+        }
         assert!(out.iter().all(|v| *v == 0.0));
+        assert_eq!(receiver.generation, 0);
     }
 }
