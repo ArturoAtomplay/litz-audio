@@ -30,8 +30,8 @@ android {
         applicationId = "audio.litz"
         minSdk = minimumAndroidApi
         targetSdk = 37
-        versionCode = 7
-        versionName = "0.6.1"
+        versionCode = 8
+        versionName = "0.6.2"
         // Lint cannot evaluate nativeAbis, which includes x86_64.
         //noinspection ChromeOsAbiSupport
         ndk { abiFilters += nativeAbis.keys }
