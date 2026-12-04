@@ -5,6 +5,12 @@
 #include <memory>
 #include <oboe/FullDuplexStream.h>
 #include <oboe/Oboe.h>
+#include <oboe/OboeExtensions.h>
+#include <pthread.h>
+#include <sys/resource.h>
+#include <system_error>
+#include <thread>
+#include <unistd.h>
 
 struct Faults {
     std::atomic<int> error{0};
@@ -37,6 +43,9 @@ struct LitzAudio : oboe::FullDuplexStream {
     std::shared_ptr<Events> events = std::make_shared<Events>(bridge, faults);
     std::array<float, 2048> scratch{};
     int32_t outputXruns = 0;
+    bool pulling = false;
+    std::thread reader;
+    std::atomic<bool> reading{false};
 
     explicit LitzAudio(void *b) : bridge(b) {}
     // Like oboe::LatencyTuner: start at two bursts, add one per xrun.
@@ -69,6 +78,20 @@ struct LitzAudio : oboe::FullDuplexStream {
             litz_render(bridge, static_cast<float *>(data), frames);
         }
         return oboe::DataCallbackResult::Continue;
+    }
+    void pull() {
+        pthread_setname_np(pthread_self(), "litz-capture");
+        setpriority(PRIO_PROCESS, gettid(), -16);
+        std::array<float, 480> block{};
+        while (reading.load() && faults->error.load() == 0) {
+            auto result = input->read(block.data(), block.size(), 1000000000);
+            if (!result || result.value() == 0) {
+                if (reading.load())
+                    events->fault(1);
+                return;
+            }
+            litz_capture(bridge, block.data(), result.value());
+        }
     }
     oboe::DataCallbackResult onBothStreamsReady(const void *capture, int captured, void *render,
                                                 int frames) override {
@@ -112,11 +135,18 @@ struct LitzAudio : oboe::FullDuplexStream {
                 ->setContentType(oboe::ContentType::Music)
                 ->setErrorCallback(events)
                 ->setRoutingCallback(events);
+            // After a partial buffer, a legacy AudioRecord callback thread sleeps
+            // for 1.1x the missing frames instead of waiting for the server, so a
+            // burst written in pieces reaches the callback a period late. A
+            // blocking read waits for the server.
+            bool micOnly = isInput && !playback;
+            bool pull = micOnly && oboe::AudioStreamBuilder::isAAudioRecommended() &&
+                        !oboe::OboeExtensions::isMMapSupported();
             // Open at native hardware rate first. On a non-48k route use Oboe's
             // explicit native-rate software converter, not Android's slow mixer
             // rate conversion. The wire/engine clock remains 48k.
             if (!isInput || !playback)
-                b.setDataCallback(this);
+                b.setDataCallback(pull ? nullptr : this);
             if (isInput && output)
                 b.setBufferCapacityInFrames(output->getBufferCapacityInFrames() * 2);
             auto tryOpen = [&]() {
@@ -140,6 +170,21 @@ struct LitzAudio : oboe::FullDuplexStream {
                 result = tryOpen();
                 if (result != oboe::Result::OK)
                     return result;
+            }
+            if (micOnly) {
+                bool legacy =
+                    s->usesAAudio() && (pull || !oboe::OboeExtensions::isMMapUsed(s.get()));
+                if (legacy != pull) {
+                    pull = legacy;
+                    s->close();
+                    b.setDataCallback(pull ? nullptr : this);
+                    result = tryOpen();
+                    if (result != oboe::Result::OK)
+                        return result;
+                }
+                if (pull && !s->usesAAudio())
+                    return oboe::Result::ErrorInternal;
+                pulling = pull;
             }
             if (s->getSampleRate() != 48000 || s->getFormat() != oboe::AudioFormat::Float ||
                 s->getChannelCount() != (isInput ? 1 : 2) || (id != 0 && s->getDeviceId() != id))
@@ -165,6 +210,12 @@ struct LitzAudio : oboe::FullDuplexStream {
         return oboe::Result::OK;
     }
     ~LitzAudio() {
+        if (reader.joinable()) {
+            // stop() interrupts a blocking read; close only once the reader is gone.
+            reading.store(false);
+            input->stop();
+            reader.join();
+        }
         // stop() waits for the callback, unlike requestStop(). Never close the
         // nonblocking input until no output callback can reference it.
         if (output) {
@@ -195,6 +246,15 @@ extern "C" int litz_audio_start(LitzAudio *a) {
     if (a->input && a->output)
         return static_cast<int>(a->start());
     auto r = a->input ? a->input->requestStart() : oboe::Result::OK;
+    if (r == oboe::Result::OK && a->pulling) {
+        a->reading.store(true);
+        try {
+            a->reader = std::thread(&LitzAudio::pull, a);
+        } catch (const std::system_error &) {
+            a->reading.store(false);
+            return static_cast<int>(oboe::Result::ErrorInternal);
+        }
+    }
     if (r == oboe::Result::OK && a->output)
         r = a->output->requestStart();
     return static_cast<int>(r);
