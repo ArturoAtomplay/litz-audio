@@ -128,7 +128,7 @@ fn secure(
     key: &Key,
     address: SocketAddr,
 ) -> Result<StreamOwned<ClientConnection, TcpStream>, Failure> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| internal(&error.to_string()))?

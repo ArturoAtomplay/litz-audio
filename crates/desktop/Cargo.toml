@@ -28,14 +28,14 @@ tract-pulse = "=0.21.4"
 tract-hir = "=0.21.4"
 ndarray = "=0.15.6"
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, features = ["tract"] }
-mdns-sd = "=0.22.0"
+mdns-sd = "=0.22.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true
 libpulse-binding = "=2.30.1"
 libc = "=0.2.191"
-zbus = { version = "=6.5.0", default-features = false, features = ["tokio", "proxy"] }
-futures-lite = { version = "=2.6.1", default-features = false }
+zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy"] }
+futures-lite = { version = "=2.7.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "=0.27.0"
@@ -44,7 +44,7 @@ windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = ["ApplicationModel", "Data_Xml_Dom", "Foundation", "Media_Control", "UI_Notifications", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Registry", "Win32_System_Variant", "Win32_UI_Notifications", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = { version = "=6.5.0", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = { version = "=6.6.0", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [lints]
 workspace = true
