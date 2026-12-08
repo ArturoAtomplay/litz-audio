@@ -9,9 +9,13 @@ updates:
       # ndarray 0.15.
       - dependency-name: "tract-*"
       - dependency-name: ndarray
-      # #[implement] needs the windows-core that the windows crate uses, so
-      # it moves only together with windows.
+      # #[implement] needs the windows-core that the windows crate uses, and
+      # wasapi still builds against windows 0.62, so these move only in a
+      # deliberate migration validated on Windows, not in the weekly group.
+      - dependency-name: windows
+      - dependency-name: windows-sys
       - dependency-name: windows-core
+      - dependency-name: wasapi
     groups:
       cargo:
         patterns: ["*"]
