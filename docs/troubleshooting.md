@@ -50,6 +50,21 @@ On NixOS, `services.litz-audio.enable = true` already opens the port.
 
 On Windows, go to **Windows Security → Firewall & network protection → Allow an app through firewall** and allow `litzd.exe` on private networks. Also check that your Wi-Fi is set as a private network and not a public one.
 
+## The computer stops using its network when the phone is plugged in over USB
+
+USB tethering gives the computer a default route through the phone. If the computer already has internet over Ethernet or Wi-Fi and that route wins on metric, all IPv4 traffic — a browser, Discord, a game — leaves through the phone, not just Litz. `ip route get 1.1.1.1` shows it: if the `via` is the phone's address, that's it. If the cable is the computer's only way online, leave it as it is.
+
+To use the cable only as the Litz link, tell the computer to ignore that default route. The local route to the phone stays, so Litz still goes over USB. Raising its metric above your other connection's also works, and leaves the phone as a fallback.
+
+On Linux with NetworkManager, find the USB interface's connection in `nmcli device status` and run:
+
+```sh
+nmcli connection modify "NAME" ipv4.never-default yes ipv6.never-default yes
+nmcli connection up "NAME"
+```
+
+On Windows, give the phone's adapter a high manual metric (9999, for example) in its IPv4 properties.
+
 ## The pairing prompt doesn't show up on the computer
 
 The prompt is a desktop notification with **Allow** and **Deny** buttons. If the phone says the computer couldn't show it, turn off Do Not Disturb and make sure notifications are on for Litz Audio.

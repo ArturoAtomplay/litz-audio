@@ -50,6 +50,21 @@ En NixOS, `services.litz-audio.enable = true` ya abre el puerto.
 
 En Windows, ve a **Seguridad de Windows → Firewall y protección de red → Permitir una aplicación a través del firewall** y permite `litzd.exe` en redes privadas. Revisa también que tu Wi-Fi esté configurado como red privada y no pública.
 
+## La computadora deja de usar su red al conectar el teléfono por USB
+
+El anclaje USB le entrega a la computadora una ruta por defecto por el teléfono. Si la computadora ya tiene internet por Ethernet o Wi-Fi y esa ruta le gana en métrica, todo el tráfico IPv4 —un navegador, Discord, un juego— sale por el teléfono, no solo Litz. `ip route get 1.1.1.1` lo muestra: si el `via` es la dirección del teléfono, es esto. Si el cable es la única conexión de la computadora, déjalo así.
+
+Para usar el cable solo como enlace de Litz, dile que ignore esa ruta por defecto. La ruta local al teléfono se queda, así que Litz sigue por USB. Subir su métrica por encima de la de tu otra conexión también funciona, y deja al teléfono como respaldo.
+
+En Linux con NetworkManager, busca la conexión de la interfaz USB en `nmcli device status` y ejecuta:
+
+```sh
+nmcli connection modify "NOMBRE" ipv4.never-default yes ipv6.never-default yes
+nmcli connection up "NOMBRE"
+```
+
+En Windows, ponle una métrica manual alta (9999, por ejemplo) al adaptador del teléfono en sus propiedades IPv4.
+
 ## No aparece el aviso de vinculación en la computadora
 
 El aviso es una notificación del escritorio con los botones **Allow** y **Deny** (por ahora solo en inglés). Si el teléfono dice que la computadora no pudo mostrarlo, desactiva el modo No molestar y revisa que las notificaciones de Litz Audio estén activadas.
