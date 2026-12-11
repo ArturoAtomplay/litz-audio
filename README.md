@@ -73,6 +73,8 @@ With the microphone on, the PC also hears whatever comes out of the phone's spea
 
 To see or remove paired phones from the computer, run `litzd devices` or `litzd forget NAME` (`litzd forget --all` removes every phone).
 
+There is no Litz window on the computer, on Linux or Windows. `litzd` runs in the background, and the only thing that appears there is the pairing prompt from step 3. Everything you use day to day — the microphone, Listen, outputs, mute and audio settings — is in the phone app, so the controls are the same whichever OS the computer runs.
+
 ### Listening
 
 Turn on **Listen** and choose which way.

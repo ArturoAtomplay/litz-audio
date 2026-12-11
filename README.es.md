@@ -73,6 +73,8 @@ Con el micrófono activado, la PC también oye lo que suene por el altavoz del t
 
 Para ver o quitar teléfonos vinculados desde la computadora, usa `litzd devices` o `litzd forget NOMBRE` (`litzd forget --all` quita todos).
 
+No hay una ventana de Litz en la computadora, ni en Linux ni en Windows. `litzd` corre en segundo plano y lo único que aparece ahí es el aviso de vinculación del paso 3. Todo lo que usas cada día —el micrófono, Escuchar, las salidas, el silencio y los ajustes de audio— está en la app del teléfono, así que los controles son los mismos en cualquier sistema.
+
 ### Escuchar
 
 Activa **Escuchar** y elige en qué sentido.
