@@ -16,17 +16,16 @@ use std::{
         atomic::{AtomicBool, AtomicPtr, Ordering},
         mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use volume::Listened;
-use wasapi::{
-    AudioClient, AudioRenderClient, DeviceEnumerator, DeviceEventCallbacks, Direction, Handle,
-    Role, SampleType, StreamMode, WaveFormat,
-};
+use wasapi::{DeviceEnumerator, DeviceEventCallbacks, Direction, Role};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
 };
+
+use crate::driver::Microphone;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static STOP_SIGNAL: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -95,57 +94,6 @@ impl Drop for Com {
     }
 }
 
-/// Matches the adapter VB-CABLE's driver installs, not an endpoint name people
-/// can rename in Sound settings.
-fn is_cable(device: &wasapi::Device) -> bool {
-    device
-        .get_interface_friendlyname()
-        .is_ok_and(|name| name == "VB-Audio Virtual Cable")
-}
-
-struct Render {
-    client: AudioClient,
-    render: AudioRenderClient,
-    event: Handle,
-}
-impl Render {
-    fn open() -> Result<Self> {
-        let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
-        let device = (0..devices.get_nbr_devices()?)
-            .filter_map(|i| devices.get_device_at_index(i).ok())
-            .filter(is_cable)
-            .min_by_key(|device| {
-                !device
-                    .get_description()
-                    .is_ok_and(|pin| pin == "CABLE Input")
-            })
-            .ok_or("install VB-CABLE, then select CABLE Output in calling apps; listening remains available")?;
-        let mut client = device.get_iaudioclient()?;
-        client.initialize_client(
-            &WaveFormat::new(32, 32, SampleType::Float, pcm::RATE as usize, 2, None),
-            Direction::Render,
-            StreamMode::EventsShared {
-                autoconvert: true,
-                buffer_duration_hns: 200000,
-            },
-            None,
-        )?;
-        let event = client.set_get_eventhandle()?;
-        let render = client.get_audiorenderclient()?;
-        client.start_stream()?;
-        Ok(Self {
-            client,
-            render,
-            event,
-        })
-    }
-}
-impl Drop for Render {
-    fn drop(&mut self) {
-        let _ = self.client.stop_stream();
-    }
-}
-
 /// A WASAPI object on its way from the device thread to the audio thread.
 struct Opened<T>(T);
 // SAFETY: COM objects made in the multithreaded apartment may be called from
@@ -202,7 +150,7 @@ enum Ready {
         tokio::sync::oneshot::Sender<Option<CaptureRoute>>,
         Permit,
     ),
-    Render(Opened<Render>),
+    Microphone(Microphone),
     Moved(Option<Opened<Box<Capture>>>),
     /// Starts playing the phone, or with `None` stops.
     Phone(Option<Opened<Box<Phone>>>),
@@ -342,8 +290,8 @@ fn serve_devices(
             DeviceWork::Changed => {
                 outputs.send_replace(());
                 if !mic_available.load(Ordering::Acquire)
-                    && let Ok(render) = Render::open()
-                    && ready.send(Ready::Render(Opened(render))).is_err()
+                    && let Ok(microphone) = Microphone::open()
+                    && ready.send(Ready::Microphone(microphone)).is_err()
                 {
                     break;
                 }
@@ -387,15 +335,19 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
         Some(route @ Route::Mirror { .. }) => route.clone(),
         _ => Route::Mirror { name: None },
     });
-    let mut render = Render::open()
-        .inspect_err(|error| warning!("virtual microphone unavailable: {error}"))
+    let mut microphone = Microphone::open()
+        .inspect_err(|error| {
+            warning!(
+                "Litz Microphone unavailable, reinstall Litz to restore its audio driver: {error}"
+            )
+        })
         .ok();
     let mut capture = Capture::open(&route)
         .inspect_err(|error| warning!("capture route unavailable: {error}"))
         .ok();
     let wake = Wake::try_new()?;
     let reset = Arc::new(AtomicBool::new(true));
-    let mic_available = Arc::new(AtomicBool::new(render.is_some()));
+    let mic_available = Arc::new(AtomicBool::new(microphone.is_some()));
     let mut fault = Arc::new(AtomicBool::new(false));
     let mut follow = matches!(route, Route::Mirror { name: None });
     let mut listening = false;
@@ -469,8 +421,10 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
                 )
             })?
     };
+    let timer = crate::platform::Timer::new()?;
+    let mut feeding = false;
     let mut mono = [0u8; pcm::CAPACITY * 4];
-    let mut stereo = [0u8; pcm::CAPACITY * 8];
+    let mut samples = [0i32; pcm::CAPACITY];
     STOP_SIGNAL.store(signal.0, Ordering::Release);
     while !STOP.load(Ordering::Acquire) && !devices.is_finished() {
         while let Ok(next) = ready.try_recv() {
@@ -502,8 +456,8 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
                     });
                     let _ = reply.send(result);
                 }
-                Ready::Render(Opened(next)) => {
-                    render = Some(next);
+                Ready::Microphone(next) => {
+                    microphone = Some(next);
                     mic_available.store(true, Ordering::Release);
                 }
                 Ready::Moved(next) => {
@@ -541,27 +495,30 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
                 wake.signal();
             }
         }
-        if let Some(r) = &render {
+        if let Some(m) = &microphone {
             let result = (|| -> Result<()> {
-                let frames = r.client.get_available_space_in_frames()? as usize;
-                if frames > pcm::CAPACITY {
-                    return Err("WASAPI render backlog".into());
+                let (running, queued) = m.state()?;
+                if !running {
+                    feeding = false;
+                    return Ok(());
                 }
-                let restart = reset.swap(false, Ordering::AcqRel);
+                let restart = reset.swap(false, Ordering::AcqRel) || !feeding;
+                feeding = true;
                 if restart {
                     consumer.clear();
                 }
+                let frames = Microphone::TARGET.saturating_sub(queued).min(pcm::CAPACITY);
                 consumer.render(&mut mono[..frames * 4]);
-                for (source, dest) in mono[..frames * 4]
+                for (source, sample) in mono[..frames * 4]
                     .as_chunks::<4>()
                     .0
                     .iter()
-                    .zip(stereo.as_chunks_mut::<8>().0.iter_mut())
+                    .zip(&mut samples)
                 {
-                    dest[..4].copy_from_slice(source);
-                    dest[4..].copy_from_slice(source);
+                    *sample =
+                        (f32::from_le_bytes(*source).clamp(-1.0, 1.0) * 2_147_483_648.0) as i32;
                 }
-                r.render.write_to_device(&stereo[..frames * 8], None)?;
+                m.write(&samples[..frames])?;
                 if frames > 0
                     && demand
                         .push(Demand {
@@ -577,30 +534,35 @@ pub fn run(claim: &crate::server::Claim, tone: bool, route: Option<Route>) -> Re
             })();
             if let Err(error) = result {
                 warning!("{error}");
-                render = None;
+                microphone = None;
+                feeding = false;
                 mic_available.store(false, Ordering::Release);
                 consumer.clear();
             }
         }
         wake.signal();
-        let mut events = [signal.0; 4];
-        let mut count = 1;
-        if let Some(r) = &render {
-            events[count] = r.event.as_handle().0;
-            count += 1;
+        if feeding {
+            // The driver has no WASAPI event to wait on; feeding keeps its
+            // queue topped up on the high-resolution timer instead.
+            timer.sleep(Duration::from_millis(5));
+        } else {
+            let mut events = [signal.0; 4];
+            let mut count = 1;
+            if let Some(c) = capture.as_ref().filter(|c| c.active) {
+                events[count] = c.event.as_handle().0;
+                count += 1;
+            }
+            if let Some(output) = phone.as_ref().and_then(|phone| phone.output.as_ref()) {
+                events[count] = output.event.as_handle().0;
+                count += 1;
+            }
+            // With a microphone present but not yet feeding, poll its state
+            // so a calling app starting to record is noticed promptly.
+            let timeout: u32 = if microphone.is_some() { 10 } else { INFINITE };
+            // SAFETY: each handle stays open across the wait: the signal for the
+            // whole loop, the device events while `capture` and `phone` own them.
+            unsafe { WaitForMultipleObjects(count as u32, events.as_ptr(), 0, timeout) };
         }
-        if let Some(c) = capture.as_ref().filter(|c| c.active) {
-            events[count] = c.event.as_handle().0;
-            count += 1;
-        }
-        if let Some(output) = phone.as_ref().and_then(|phone| phone.output.as_ref()) {
-            events[count] = output.event.as_handle().0;
-            count += 1;
-        }
-        // SAFETY: each handle stays open across the wait: the signal for the
-        // whole loop, the device events while `render`, `capture` and `phone`
-        // own them.
-        unsafe { WaitForMultipleObjects(count as u32, events.as_ptr(), 0, INFINITE) };
     }
     STOP_SIGNAL.store(std::ptr::null_mut(), Ordering::Release);
     let finished = network.finish();

@@ -88,7 +88,7 @@ The app and `litzd` are on versions that can't talk to each other. Install the l
 In the app you're calling or recording with, pick the right microphone:
 
 - Linux: **Litz Microphone**
-- Windows: **CABLE Output**. This needs [VB-CABLE](https://vb-audio.com/Cable/). Without it, the phone tells you the computer has no virtual microphone.
+- Windows: **Litz Microphone**. Without it, the phone tells you the computer has no virtual microphone; run the Litz installer again.
 
 Also check that **Mute** is off in the Litz app.
 
