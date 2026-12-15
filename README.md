@@ -51,7 +51,7 @@ On NixOS, the flake in this repo has a module: `services.litz-audio.enable = tru
 
 ### Windows
 
-Run the installer from the [releases page](https://github.com/ArturoAtomplay/litz-audio/releases). To use the phone as a microphone you also need [VB-CABLE](https://vb-audio.com/Cable/). Listening works without it, in either direction.
+Run the installer from the [releases page](https://github.com/ArturoAtomplay/litz-audio/releases). It also installs Litz Microphone, Litz's own audio driver, so the phone works as a microphone with nothing else to install.
 
 ### Android
 
@@ -65,7 +65,7 @@ Install the APK from the [releases page](https://github.com/ArturoAtomplay/litz-
 
 Both screens show the same six-digit code while pairing. Only allow it if they match. After the first time, the phone reconnects by itself.
 
-In Discord, Zoom or whatever you call with, pick **Litz Microphone** (Linux) or **CABLE Output** (Windows) as the microphone.
+In Discord, Zoom or whatever you call with, pick **Litz Microphone** as the microphone.
 
 If the phone doesn't see the computer, try **Pair by IP address**, and check that your firewall lets through UDP port 47165 and mDNS (UDP 5353). USB tethering works too. More help is in [Troubleshooting](docs/troubleshooting.md).
 

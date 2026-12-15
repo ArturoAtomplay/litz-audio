@@ -1,5 +1,17 @@
 use litz_core::protocol::Route;
 
+#[cfg(windows)]
+pub const HELP: &str = "litzd — Litz Audio background agent
+  litzd [--mirror NAME|default]   run the agent; --mirror overrides the saved output
+  litzd devices                   list paired phones
+  litzd forget NAME|ID            unpair a phone
+  litzd forget --all              unpair every phone
+  litzd install-driver INF        install Litz Microphone from an INF (admin)
+  litzd uninstall-driver          remove Litz Microphone (admin)
+  litzd --version
+Phones pair by tapping this computer in the Litz app, then allowing the prompt on this computer.";
+
+#[cfg(not(windows))]
 pub const HELP: &str = "litzd — Litz Audio background agent
   litzd [--mirror NAME|default]   run the agent; --mirror overrides the saved output
   litzd devices                   list paired phones
@@ -14,7 +26,14 @@ pub enum Command {
     Devices,
     Forget(String),
     ForgetAll,
-    Run { tone: bool, route: Option<Route> },
+    #[cfg(windows)]
+    InstallDriver(std::path::PathBuf),
+    #[cfg(windows)]
+    UninstallDriver,
+    Run {
+        tone: bool,
+        route: Option<Route>,
+    },
 }
 
 pub fn parse(args: Vec<String>) -> Result<Command, &'static str> {
@@ -26,6 +45,12 @@ pub fn parse(args: Vec<String>) -> Result<Command, &'static str> {
         [command, phone] if command == "forget" && !phone.is_empty() => {
             return Ok(Command::Forget(phone.clone()));
         }
+        #[cfg(windows)]
+        [command, inf] if command == "install-driver" => {
+            return Ok(Command::InstallDriver(inf.into()));
+        }
+        #[cfg(windows)]
+        [only] if only == "uninstall-driver" => return Ok(Command::UninstallDriver),
         _ => {}
     }
     let mut args = args.into_iter();

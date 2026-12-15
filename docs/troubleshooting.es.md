@@ -88,7 +88,7 @@ La app y `litzd` están en versiones que no se entienden entre sí. Instala la �
 En la app con la que llamas o grabas, elige el micrófono correcto:
 
 - Linux: **Litz Microphone**
-- Windows: **CABLE Output**. Necesita [VB-CABLE](https://vb-audio.com/Cable/). Sin él, el teléfono te avisa que la computadora no tiene un micrófono virtual.
+- Windows: **Litz Microphone**. Sin él, el teléfono te avisa que la computadora no tiene un micrófono virtual; ejecuta otra vez el instalador de Litz.
 
 Revisa también que **Silenciar** esté desactivado en la app de Litz.
 
