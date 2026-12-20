@@ -7,7 +7,7 @@ use litz_core::{
 use super::{RouteWork, Streaming, VoiceChange, VoiceStep, retire};
 impl Streaming<'_> {
     pub(super) async fn voice_step(&mut self, step: VoiceStep) -> Result<()> {
-        match (self.voice_change.take(), step) {
+        match (self.voice_state.voice_change.take(), step) {
             (
                 Some(VoiceChange::Preparing {
                     request_id,
@@ -52,7 +52,7 @@ impl Streaming<'_> {
         expected: u64,
         prepared: std::result::Result<Option<Worker>, String>,
     ) -> Result<()> {
-        let routing = matches!(self.route_work, Some(RouteWork::Apply { .. }));
+        let routing = matches!(self.route_state.route_work, Some(RouteWork::Apply { .. }));
         let next = match prepared {
             Ok(next) if self.session.revision == expected && !routing => next,
             Ok(next) => {
@@ -69,7 +69,7 @@ impl Streaming<'_> {
         let task = tokio::task::spawn_blocking(move || {
             crate::settings::save(&saved).map_err(|e| e.to_string())
         });
-        self.voice_change = Some(VoiceChange::Committing {
+        self.voice_state.voice_change = Some(VoiceChange::Committing {
             request_id,
             settings,
             expected,
@@ -86,11 +86,11 @@ impl Streaming<'_> {
         next: Option<Worker>,
     ) -> Result<()> {
         if let Some(mut next) = next {
-            if let Some(old) = &self.voice {
+            if let Some(old) = &self.voice_state.voice {
                 next.transition_from(old);
             }
-            retire(self.voice.replace(next));
-        } else if let Some(current) = &mut self.voice {
+            retire(self.voice_state.voice.replace(next));
+        } else if let Some(current) = &mut self.voice_state.voice {
             current.configure(settings);
         }
         // Keep the pending PCM tail: dropping it splices the waveform.
@@ -111,13 +111,13 @@ impl Streaming<'_> {
         if expected != self.session.revision {
             return error(Code::RevisionConflict);
         }
-        if self.voice_change.is_some() {
+        if self.voice_state.voice_change.is_some() {
             return error(Code::Busy);
         }
         if !crate::server::available_suppression().contains(&settings.suppression) {
             return error(Code::Unsupported);
         }
-        let current = self.voice.as_ref();
+        let current = self.voice_state.voice.as_ref();
         let reuse = current.is_some_and(|voice| voice.can_configure(settings));
         let history = current.map(Worker::history).unwrap_or_default();
         let level = current.and_then(Worker::level);
@@ -128,7 +128,7 @@ impl Streaming<'_> {
                 Worker::warm(settings, history, level).map(Some)
             }
         });
-        self.voice_change = Some(VoiceChange::Preparing {
+        self.voice_state.voice_change = Some(VoiceChange::Preparing {
             request_id,
             settings,
             expected,

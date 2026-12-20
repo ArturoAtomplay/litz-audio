@@ -14,7 +14,7 @@ use super::{PhoneAudio, RouteDone, RouteWork, Streaming, VoiceChange, label, sav
 impl Streaming<'_> {
     /// The listened output's mute, while listening.
     fn output_mute(&self) -> Option<OutputMute> {
-        self.encoder.as_ref()?;
+        self.mic.encoder.as_ref()?;
         *self.ports.capture.as_ref()?.output.borrow()
     }
 
@@ -23,8 +23,8 @@ impl Streaming<'_> {
     }
 
     fn wanted_hold(&self) -> Option<Hold> {
-        self.encoder.as_ref()?;
-        if !self.mute_output {
+        self.mic.encoder.as_ref()?;
+        if !self.route_state.mute_output {
             return None;
         }
         Some(Hold {
@@ -35,13 +35,13 @@ impl Streaming<'_> {
     /// Once the person unmutes the computer themselves, the phone's request
     /// to mute it no longer stands.
     pub(super) fn output_changed(&mut self) {
-        if self.mute_output
+        if self.route_state.mute_output
             && self
                 .output_mute()
                 .is_some_and(|mute| mute.muting == Muting::Overridden)
         {
             info!("the computer was unmuted on the computer");
-            self.mute_output = false;
+            self.route_state.mute_output = false;
         }
     }
 
@@ -49,19 +49,19 @@ impl Streaming<'_> {
     /// is not retried: the next change of what listening wants sends it again.
     pub(super) async fn update_hold(&mut self) {
         let wanted = self.wanted_hold();
-        if self.route_work.is_some() || wanted == self.hold {
+        if self.route_state.route_work.is_some() || wanted == self.route_state.hold {
             return;
         }
         if let Err(error) = hold(self.ports, wanted.clone()).await {
             warning!("could not change the listened output: {error}");
         }
-        self.hold = wanted;
+        self.route_state.hold = wanted;
     }
 
     /// Undoes the hold when the session ends. A save still running would
     /// otherwise land after the one that forgets the held output.
     pub(super) async fn release_output(&mut self) {
-        match self.route_work.take() {
+        match self.route_state.route_work.take() {
             Some(RouteWork::PlayPhone { task, .. }) => {
                 if let Ok(Some(_)) = task.await
                     && let Err(error) = play_phone(self.ports, None).await
@@ -76,7 +76,7 @@ impl Streaming<'_> {
             }
             _ => (),
         }
-        if self.hold.take().is_some()
+        if self.route_state.hold.take().is_some()
             && let Err(error) = hold(self.ports, None).await
         {
             warning!("could not restore the listened output: {error}");
@@ -94,18 +94,21 @@ impl Streaming<'_> {
             .output_mute()
             .filter(|mute| mute.muting == Muting::Held)
             .and_then(|_| self.ports.output());
-        let saving_voice = matches!(self.voice_change, Some(VoiceChange::Committing { .. }));
-        if self.route_work.is_some() || saving_voice || held == self.ports.held_output {
+        let saving_voice = matches!(
+            self.voice_state.voice_change,
+            Some(VoiceChange::Committing { .. })
+        );
+        if self.route_state.route_work.is_some() || saving_voice || held == self.ports.held_output {
             return;
         }
         self.ports.held_output = held;
-        self.route_work = Some(RouteWork::SaveHeld {
+        self.route_state.route_work = Some(RouteWork::SaveHeld {
             task: save(self.ports.settings()),
         });
     }
 
     pub(super) fn list_outputs(&mut self, request_id: u32, recover: bool) {
-        self.route_work = Some(RouteWork::Inventory {
+        self.route_state.route_work = Some(RouteWork::Inventory {
             request_id,
             recover,
             task: inventory(self.ports),
@@ -113,7 +116,7 @@ impl Streaming<'_> {
     }
 
     fn listed_again(&self, endpoints: &[Endpoint]) -> bool {
-        self.encoder.is_some()
+        self.mic.encoder.is_some()
             && self.ports.capture.is_none()
             && self
                 .ports
@@ -123,7 +126,7 @@ impl Streaming<'_> {
     }
 
     pub(super) async fn route_finished(&mut self, done: RouteDone) -> Result<()> {
-        match (self.route_work.take(), done) {
+        match (self.route_state.route_work.take(), done) {
             (
                 Some(RouteWork::Inventory {
                     request_id,
@@ -133,12 +136,12 @@ impl Streaming<'_> {
                 RouteDone::Inventory(endpoints),
             ) => {
                 let back = recover && endpoints.as_ref().is_ok_and(|e| self.listed_again(e));
-                let last = std::mem::take(&mut self.advertised.endpoints);
+                let last = std::mem::take(&mut self.route_state.advertised.endpoints);
                 let endpoints = listed(endpoints, last);
                 remember_label(self.ports, &endpoints);
-                self.advertised = routes(self.ports, endpoints);
-                self.advertised.voice_runtime = self.voice_runtime();
-                self.advertised.output = self.output_state();
+                self.route_state.advertised = routes(self.ports, endpoints);
+                self.route_state.advertised.voice_runtime = self.voice_runtime();
+                self.route_state.advertised.output = self.output_state();
                 self.reply(request_id, self.capabilities()).await?;
                 if back {
                     self.reopen(None);
@@ -157,12 +160,12 @@ impl Streaming<'_> {
                 if let Err(error) = persisted {
                     warning!("route applied but settings persistence failed: {error}");
                 }
-                self.ports.label = label(&route, &self.advertised.endpoints);
+                self.ports.label = label(&route, &self.route_state.advertised.endpoints);
                 self.install(route, next);
                 info!("output set to {}", self.describe());
                 self.ports.revision = self.next_revision()?;
                 self.session.revision = self.ports.revision;
-                self.sender = MediaSender::default();
+                self.playback.sender = MediaSender::default();
                 self.reply(request_id, self.status()).await
             }
             (Some(RouteWork::Reopen { start, .. }), RouteDone::Reopen(reopened)) => {
@@ -190,7 +193,7 @@ impl Streaming<'_> {
                     warning!("cannot play the phone on {}", self.describe());
                     return self.error(request_id, Code::RouteConflict).await;
                 };
-                self.phone = Some(PhoneAudio::new(Receiver::try_new(config)?, port));
+                self.playback.phone = Some(PhoneAudio::new(Receiver::try_new(config)?, port));
                 self.session.start(config).map_err(|_| "start")?;
                 info!("playing the phone on {}", self.describe());
                 self.reply(request_id, self.status()).await
@@ -200,7 +203,7 @@ impl Streaming<'_> {
     }
 
     pub(super) fn reopen(&mut self, start: Option<(u32, Config)>) {
-        self.route_work = Some(RouteWork::Reopen {
+        self.route_state.route_work = Some(RouteWork::Reopen {
             start,
             task: open_capture(self.ports, self.ports.route.clone()),
         });
@@ -208,8 +211,8 @@ impl Streaming<'_> {
 
     fn install(&mut self, route: Route, next: CaptureRoute) {
         install_capture(self.ports, route, next);
-        self.lost = false;
-        self.captured_frames = 0;
+        self.mic.lost = false;
+        self.mic.captured_frames = 0;
     }
 
     /// While listening, a reopened capture starts at once; one that will not
@@ -236,12 +239,12 @@ impl Streaming<'_> {
     }
 
     pub(super) fn mute_output(&mut self, muted: bool) -> Message {
-        if self.encoder.is_none() {
+        if self.mic.encoder.is_none() {
             return Message::Error {
                 code: Code::RouteConflict,
             };
         }
-        self.mute_output = muted;
+        self.route_state.mute_output = muted;
         self.status()
     }
 }

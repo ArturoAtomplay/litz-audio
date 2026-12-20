@@ -46,7 +46,7 @@ impl Streaming<'_> {
                 None => return Ok(None),
             },
             Message::MuteOutput { muted } => self.mute_output(muted),
-            Message::MediaControl { action } => match &self.media {
+            Message::MediaControl { action } => match &self.playback.media {
                 Some(media) if media.control(action).await => self.status(),
                 Some(_) => Message::Error {
                     code: Code::Invalid,
@@ -70,19 +70,19 @@ impl Streaming<'_> {
         config: Config,
     ) -> Result<Option<Message>> {
         let error = |code| Ok(Some(Message::Error { code }));
-        if config.stream == Stream::Mic && self.mic_start.is_some() {
+        if config.stream == Stream::Mic && self.mic.mic_start.is_some() {
             return error(Code::Busy);
         }
         if let Err(code) = self.session.validate_start(config) {
             return error(code);
         }
         if config.stream == Stream::Phone {
-            if let Some(phone) = &mut self.phone {
+            if let Some(phone) = &mut self.playback.phone {
                 phone.receiver = Receiver::try_new(config)?;
                 self.session.start(config).map_err(|_| "start")?;
                 return Ok(Some(self.status()));
             }
-            self.route_work = Some(RouteWork::PlayPhone {
+            self.route_state.route_work = Some(RouteWork::PlayPhone {
                 request_id,
                 config,
                 task: play_phone(self.ports, Some(self.ports.route.clone())),
@@ -98,8 +98,8 @@ impl Streaming<'_> {
                 warning!("saved noise suppression is not installed; starting without it");
                 settings.suppression = litz_core::protocol::Suppression::None;
             }
-            let level = self.voice_level;
-            self.mic_start = Some(MicStart {
+            let level = self.voice_state.voice_level;
+            self.mic.mic_start = Some(MicStart {
                 request_id,
                 config,
                 worker: tokio::task::spawn_blocking(move || {
@@ -143,11 +143,11 @@ impl Streaming<'_> {
     }
 
     fn begin_playback(&mut self, config: Config, encoder: Encoder) -> Result<Message> {
-        self.encoder = Some(encoder);
-        self.captured_frames = 0;
+        self.mic.encoder = Some(encoder);
+        self.mic.captured_frames = 0;
         self.session.start(config).map_err(|_| "start")?;
         if self.ports.media_controls {
-            self.media = Some(Media::start());
+            self.playback.media = Some(Media::start());
         }
         let output = self.describe();
         if self.ports.capture.is_some() {
@@ -160,11 +160,11 @@ impl Streaming<'_> {
 
     pub(super) fn drop_capture(&mut self) {
         self.ports.capture = None;
-        self.captured_frames = 0;
+        self.mic.captured_frames = 0;
     }
 
     pub(super) async fn stop(&mut self, stream: Stream) -> Result<Message> {
-        if stream == Stream::Mic && self.mic_start.is_some() {
+        if stream == Stream::Mic && self.mic.mic_start.is_some() {
             return Ok(Message::Error { code: Code::Busy });
         }
         if self.session.running[stream.index()].is_some_and(|running| running.stream == stream) {
@@ -176,12 +176,12 @@ impl Streaming<'_> {
         self.session.stop(stream);
         match stream {
             Stream::Mic => {
-                if let Some(level) = self.voice.as_ref().and_then(Worker::level) {
-                    self.voice_level = Some(level);
+                if let Some(level) = self.voice_state.voice.as_ref().and_then(Worker::level) {
+                    self.voice_state.voice_level = Some(level);
                 }
-                retire(self.voice.take());
-                self.receiver = None;
-                self.mic.clear();
+                retire(self.voice_state.voice.take());
+                self.mic.receiver = None;
+                self.mic.block.clear();
                 self.ports.reset.store(true, Ordering::Release);
             }
             Stream::Playback => {
@@ -190,10 +190,10 @@ impl Streaming<'_> {
                 {
                     warning!("capture deactivation failed: {error}");
                 }
-                self.encoder = None;
-                self.mute_output = false;
-                self.media = None;
-                self.captured_frames = 0;
+                self.mic.encoder = None;
+                self.route_state.mute_output = false;
+                self.playback.media = None;
+                self.mic.captured_frames = 0;
                 self.drain_capture();
             }
             Stream::Phone => self.stop_phone().await,
@@ -212,7 +212,10 @@ impl Streaming<'_> {
         if expected != self.session.revision {
             return error(Code::RevisionConflict);
         }
-        if matches!(self.voice_change, Some(VoiceChange::Committing { .. })) {
+        if matches!(
+            self.voice_state.voice_change,
+            Some(VoiceChange::Committing { .. })
+        ) {
             return error(Code::Busy);
         }
         if self.session.running[1].is_some() {
@@ -220,12 +223,12 @@ impl Streaming<'_> {
         }
         let saved = crate::settings::Settings {
             revision: self.next_revision()?,
-            label: label(&route, &self.advertised.endpoints),
+            label: label(&route, &self.route_state.advertised.endpoints),
             route: Some(route.clone()),
             ..self.ports.settings()
         };
         let open = open_capture(self.ports, route.clone());
-        self.route_work = Some(RouteWork::Apply {
+        self.route_state.route_work = Some(RouteWork::Apply {
             request_id,
             route,
             task: Box::pin(async move {

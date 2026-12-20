@@ -163,35 +163,88 @@ fn retire(worker: Option<Worker>) {
     }
 }
 
+struct MicState {
+    receiver: Option<Receiver>,
+    encoder: Option<Encoder>,
+    block: MicBlock,
+    captured: [f32; FRAME * 2],
+    captured_frames: usize,
+    mic_start: Option<MicStart>,
+    /// The capture failed while listening and is reopened once route work settles.
+    lost: bool,
+}
+
+impl Default for MicState {
+    fn default() -> Self {
+        Self {
+            receiver: None,
+            encoder: None,
+            block: MicBlock::default(),
+            captured: [0.0; FRAME * 2],
+            captured_frames: 0,
+            mic_start: None,
+            lost: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct VoiceState {
+    voice: Option<Worker>,
+    /// The talker's level from the last microphone run, to start the next one.
+    voice_level: Option<Level>,
+    voice_change: Option<VoiceChange>,
+}
+
+struct RouteState {
+    route_work: Option<RouteWork>,
+    /// The phone asked to mute the computer while it listens.
+    mute_output: bool,
+    /// What the audio thread was last told to change on the listened output.
+    hold: Option<Hold>,
+    advertised: DesktopRoutes,
+}
+
+impl RouteState {
+    fn new(advertised: DesktopRoutes) -> Self {
+        Self {
+            route_work: None,
+            mute_output: false,
+            hold: None,
+            advertised,
+        }
+    }
+}
+
+struct PlaybackState {
+    /// The computer's media player, while the phone listens to the computer.
+    media: Option<Media>,
+    phone: Option<PhoneAudio>,
+    packet: [u8; MAX_DATAGRAM],
+    sender: MediaSender,
+}
+
+impl Default for PlaybackState {
+    fn default() -> Self {
+        Self {
+            media: None,
+            phone: None,
+            packet: [0; MAX_DATAGRAM],
+            sender: MediaSender::default(),
+        }
+    }
+}
+
 struct Streaming<'a> {
     c: &'a quinn::Connection,
     control: &'a mut Control,
     ports: &'a mut Ports,
     hub: &'a Arc<Hub>,
     session: Session,
-    voice: Option<Worker>,
-    /// The talker's level from the last microphone run, to start the next one.
-    voice_level: Option<Level>,
-    receiver: Option<Receiver>,
-    encoder: Option<Encoder>,
-    mic: MicBlock,
-    captured: [f32; FRAME * 2],
-    captured_frames: usize,
-    mic_start: Option<MicStart>,
-    voice_change: Option<VoiceChange>,
-    route_work: Option<RouteWork>,
-    /// The capture failed while listening and is reopened once route work settles.
-    lost: bool,
-    /// The phone asked to mute the computer while it listens.
-    mute_output: bool,
-    /// What the audio thread was last told to change on the listened output.
-    hold: Option<Hold>,
-    /// The computer's media player, while the phone listens to the computer.
-    media: Option<Media>,
-    phone: Option<PhoneAudio>,
-    advertised: DesktopRoutes,
-    packet: [u8; MAX_DATAGRAM],
-    sender: MediaSender,
+    mic: MicState,
+    voice_state: VoiceState,
+    route_state: RouteState,
+    playback: PlaybackState,
     origin: Instant,
 }
 
@@ -207,11 +260,11 @@ pub async fn run(
     stream.release_output().await;
     stream.stop_phone().await;
     stream.ports.reset.store(true, Ordering::Release);
-    let next = match stream.voice_change.take() {
+    let next = match stream.voice_state.voice_change.take() {
         Some(VoiceChange::Committing { next, .. }) => next,
         _ => None,
     };
-    let workers = [stream.voice.take(), next];
+    let workers = [stream.voice_state.voice.take(), next];
     tokio::task::spawn_blocking(move || drop(workers)).await?;
     result
 }
@@ -230,24 +283,10 @@ impl<'a> Streaming<'a> {
             control,
             ports,
             hub,
-            voice: None,
-            voice_level: None,
-            receiver: None,
-            encoder: None,
-            mic: MicBlock::default(),
-            captured: [0.0; FRAME * 2],
-            captured_frames: 0,
-            mic_start: None,
-            voice_change: None,
-            route_work: None,
-            lost: false,
-            mute_output: false,
-            hold: None,
-            media: None,
-            phone: None,
-            advertised,
-            packet: [0; MAX_DATAGRAM],
-            sender: MediaSender::default(),
+            mic: MicState::default(),
+            voice_state: VoiceState::default(),
+            route_state: RouteState::new(advertised),
+            playback: PlaybackState::default(),
             origin: Instant::now(),
         })
     }
@@ -260,34 +299,34 @@ impl<'a> Streaming<'a> {
         loop {
             tokio::select! {
                 biased;
-                prepared = optional(self.mic_start.as_mut().map(|start| &mut start.worker)) => {
+                prepared = optional(self.mic.mic_start.as_mut().map(|start| &mut start.worker)) => {
                     self.mic_ready(prepared).await?;
                 }
                 changed = async { self.ports.outputs.changed().await },
-                    if self.route_work.is_none() => {
+                    if self.route_state.route_work.is_none() => {
                     changed.map_err(|_| "audio loop closed")?;
                     self.list_outputs(0, true);
                 }
-                step = optional(self.voice_change.as_mut().map(next_step)) => {
+                step = optional(self.voice_state.voice_change.as_mut().map(next_step)) => {
                     self.voice_step(step).await?;
                 }
-                done = optional(self.route_work.as_mut().map(route_done)) => {
+                done = optional(self.route_state.route_work.as_mut().map(route_done)) => {
                     self.route_finished(done).await?;
                     self.recover_capture();
                 }
                 changed = optional(self.ports.capture.as_mut().map(capture_changed)),
-                    if self.route_work.is_none() => match changed {
+                    if self.route_state.route_work.is_none() => match changed {
                         CaptureChange::Moved => self.list_outputs(0, false),
                         CaptureChange::Output => self.output_changed(),
                         CaptureChange::Closed => self.lose_capture(),
                     },
-                request = self.control.read(), if self.route_work.is_none() => {
+                request = self.control.read(), if self.route_state.route_work.is_none() => {
                     if let Some(exit) = self.request(request?).await? {
                         return Ok(exit);
                     }
                 }
-                () = optional(self.media.as_mut().map(Media::changed)) => {
-                    let media = self.media.as_ref().and_then(Media::current);
+                () = optional(self.playback.media.as_mut().map(Media::changed)) => {
+                    let media = self.playback.media.as_ref().and_then(Media::current);
                     self.reply(0, Message::Media { media }).await?;
                 }
                 datagram = self.c.read_datagram() => self.datagram(&datagram?)?,
@@ -310,13 +349,13 @@ impl<'a> Streaming<'a> {
     }
 
     fn voice_runtime(&self) -> Option<VoiceRuntime> {
-        self.receiver.as_ref()?;
-        self.voice.as_ref().map(Worker::runtime)
+        self.mic.receiver.as_ref()?;
+        self.voice_state.voice.as_ref().map(Worker::runtime)
     }
 
     fn capabilities(&self) -> Message {
         Message::Capabilities {
-            desktop: Some(self.advertised.clone()),
+            desktop: Some(self.route_state.advertised.clone()),
         }
     }
 
@@ -331,21 +370,24 @@ impl<'a> Streaming<'a> {
     async fn publish_runtime(&mut self) -> Result<()> {
         let state = self.voice_runtime();
         let output = self.output_state();
-        if self.advertised.voice_runtime == state && self.advertised.output == output {
+        if self.route_state.advertised.voice_runtime == state
+            && self.route_state.advertised.output == output
+        {
             return Ok(());
         }
-        self.advertised.voice_runtime = state;
-        self.advertised.output = output;
-        self.advertised.voice = self.ports.voice;
-        self.advertised.revision = self.ports.revision;
-        self.advertised.effective = Some(self.ports.route.clone());
-        self.advertised.resolved = self.ports.output();
+        self.route_state.advertised.voice_runtime = state;
+        self.route_state.advertised.output = output;
+        self.route_state.advertised.voice = self.ports.voice;
+        self.route_state.advertised.revision = self.ports.revision;
+        self.route_state.advertised.effective = Some(self.ports.route.clone());
+        self.route_state.advertised.resolved = self.ports.output();
         self.reply(0, self.capabilities()).await
     }
 
     fn describe(&self) -> String {
         let listed = |name: &str| {
-            find_endpoint(&self.advertised.endpoints, name).map(|endpoint| endpoint.label.clone())
+            find_endpoint(&self.route_state.advertised.endpoints, name)
+                .map(|endpoint| endpoint.label.clone())
         };
         match &self.ports.route {
             Route::Mirror { name: Some(name) } => listed(name)
