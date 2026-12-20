@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import audio.litz.R
 
 @Composable
 internal fun SettingValue(

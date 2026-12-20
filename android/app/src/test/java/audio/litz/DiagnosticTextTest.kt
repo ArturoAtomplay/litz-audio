@@ -1,5 +1,8 @@
 package audio.litz
 
+import audio.litz.ui.DiagnosticSection
+import audio.litz.ui.diagnosticText
+import audio.litz.ui.text
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

@@ -1,5 +1,8 @@
 package audio.litz
 
+import audio.litz.discovery.NearbyComputer
+import audio.litz.discovery.UsbRoutes
+import audio.litz.discovery.UsbSubnet
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

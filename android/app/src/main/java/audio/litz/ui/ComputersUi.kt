@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
@@ -36,9 +36,13 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
+import audio.litz.R
+import audio.litz.discovery.NearbyComputer
+import audio.litz.discovery.UsbTether
 import audio.litz.native.SavedComputer
 import audio.litz.native.SessionState
 import audio.litz.native.manualEndpoint
+import audio.litz.session.UiState
 
 /** How the phone reaches the computer; Tethered is Wi-Fi while a USB tether is up. */
 private enum class Link {

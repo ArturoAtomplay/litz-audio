@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.discovery
 
 import android.content.ActivityNotFoundException
 import android.content.Context

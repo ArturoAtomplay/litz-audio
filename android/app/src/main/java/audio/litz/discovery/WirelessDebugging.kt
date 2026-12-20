@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.discovery
 
 import android.Manifest
 import android.content.Context
@@ -8,9 +8,15 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.os.Process
 import android.provider.Settings
+import audio.litz.R
+import audio.litz.audio.ShellAudio
+import audio.litz.audio.ShellCapture
+import audio.litz.data.SealedFile
 import audio.litz.native.Failure
 import audio.litz.native.debuggingPair
 import audio.litz.native.debuggingRun
+import audio.litz.ui.UiText
+import audio.litz.ui.UserFacingException
 import java.io.File
 import java.net.Inet6Address
 import java.net.InetAddress

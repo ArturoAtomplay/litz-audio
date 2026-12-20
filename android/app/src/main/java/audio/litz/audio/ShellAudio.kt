@@ -1,8 +1,13 @@
-package audio.litz
+package audio.litz.audio
 
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import audio.litz.R
+import audio.litz.discovery.WirelessDebugging
+import audio.litz.session.stopped
+import audio.litz.ui.UiText
+import audio.litz.ui.text
 import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetAddress

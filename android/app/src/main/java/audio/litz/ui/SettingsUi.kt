@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.ui
 
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -27,8 +27,12 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import audio.litz.BuildConfig
+import audio.litz.R
+import audio.litz.StoreOptions
 import audio.litz.native.Settings
 import audio.litz.native.VoiceSettings
+import audio.litz.session.UiState
 import kotlinx.coroutines.delay
 
 internal val microphoneSources =

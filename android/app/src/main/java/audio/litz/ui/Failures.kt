@@ -1,5 +1,6 @@
-package audio.litz
+package audio.litz.ui
 
+import audio.litz.R
 import audio.litz.native.Code
 import audio.litz.native.Failure
 

@@ -5,6 +5,9 @@ import android.content.res.Configuration
 import androidx.test.core.app.ApplicationProvider
 import audio.litz.native.Code
 import audio.litz.native.Failure
+import audio.litz.ui.UiText
+import audio.litz.ui.failureText
+import audio.litz.ui.text
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals

@@ -1,5 +1,6 @@
 package audio.litz
 
+import audio.litz.discovery.PROTOCOL_VERSION
 import audio.litz.native.Engine
 import audio.litz.native.Failure
 import audio.litz.native.Listen
@@ -13,6 +14,7 @@ import audio.litz.native.manualEndpoint
 import audio.litz.native.mdnsHost
 import audio.litz.native.registryCreate
 import audio.litz.native.registryPhone
+import audio.litz.session.stopped
 import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse

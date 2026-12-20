@@ -3,6 +3,12 @@ package audio.litz
 import android.content.Context
 import android.content.res.Configuration
 import androidx.test.core.app.ApplicationProvider
+import audio.litz.session.SessionStatus
+import audio.litz.session.UiState
+import audio.litz.ui.Snapshot
+import audio.litz.ui.diagnosticText
+import audio.litz.ui.diagnostics
+import audio.litz.ui.inEnglish
 import java.util.Locale
 import org.junit.Assert.assertTrue
 import org.junit.Test

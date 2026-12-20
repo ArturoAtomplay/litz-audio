@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.session
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -28,6 +28,18 @@ import androidx.annotation.DrawableRes
 import androidx.annotation.RequiresApi
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Immutable
+import audio.litz.MainActivity
+import audio.litz.R
+import audio.litz.audio.ShellAudio
+import audio.litz.data.IdentityStore
+import audio.litz.data.Preferences
+import audio.litz.data.preferences
+import audio.litz.data.settingsFrom
+import audio.litz.discovery.UsbMdns
+import audio.litz.discovery.UsbRoutes
+import audio.litz.discovery.UsbSubnet
+import audio.litz.discovery.VERSION
+import audio.litz.discovery.WirelessDebugging
 import audio.litz.native.Engine
 import audio.litz.native.Failure
 import audio.litz.native.Listen
@@ -41,6 +53,11 @@ import audio.litz.native.StatusUpdate
 import audio.litz.native.VoiceSettings
 import audio.litz.native.changesAudioPath
 import audio.litz.native.defaultPort
+import audio.litz.ui.Snapshot
+import audio.litz.ui.UiText
+import audio.litz.ui.UserFacingException
+import audio.litz.ui.failureText
+import audio.litz.ui.text
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope

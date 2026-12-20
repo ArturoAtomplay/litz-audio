@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.session
 
 import android.app.Application
 import android.content.ComponentName
@@ -15,6 +15,18 @@ import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import audio.litz.R
+import audio.litz.data.IdentityStore
+import audio.litz.data.PreferenceDraft
+import audio.litz.data.Preferences
+import audio.litz.data.mergePreferences
+import audio.litz.data.preferences
+import audio.litz.data.toBundle
+import audio.litz.discovery.NearbyComputer
+import audio.litz.discovery.NearbyDiscovery
+import audio.litz.discovery.UsbRoutes
+import audio.litz.discovery.VERSION
+import audio.litz.discovery.WirelessDebugging
 import audio.litz.native.Failure
 import audio.litz.native.Listen
 import audio.litz.native.Pairing
@@ -23,6 +35,11 @@ import audio.litz.native.Route
 import audio.litz.native.SavedComputer
 import audio.litz.native.Settings
 import audio.litz.native.VoiceSettings
+import audio.litz.ui.Snapshot
+import audio.litz.ui.UiText
+import audio.litz.ui.failureText
+import audio.litz.ui.reason
+import audio.litz.ui.text
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job

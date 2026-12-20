@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Column
@@ -33,6 +33,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import audio.litz.R
 import audio.litz.native.InputSensitivity
 import audio.litz.native.Suppression
 import audio.litz.native.VoiceSettings

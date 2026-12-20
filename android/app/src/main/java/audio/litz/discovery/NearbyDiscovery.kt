@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.discovery
 
 import android.content.Context
 import android.net.nsd.NsdManager
@@ -7,7 +7,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.Immutable
+import audio.litz.R
 import audio.litz.native.protocolVersion
+import audio.litz.ui.UiText
+import audio.litz.ui.reason
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.Executor
@@ -15,7 +18,7 @@ import java.util.concurrent.Executor
 /** The computer advertises its protocol version over mDNS. */
 internal val PROTOCOL_VERSION: String = protocolVersion().toString()
 
-private val VERSION = Regex("[0-9]{1,3}")
+internal val VERSION = Regex("[0-9]{1,3}")
 
 /** A computer's certificate fingerprint as it advertises it: SHA-256 in lowercase hex. */
 internal val FINGERPRINT = Regex("[0-9a-f]{64}")

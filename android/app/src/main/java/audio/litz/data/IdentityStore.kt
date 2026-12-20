@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.data
 
 import android.content.Context
 import audio.litz.native.Identity

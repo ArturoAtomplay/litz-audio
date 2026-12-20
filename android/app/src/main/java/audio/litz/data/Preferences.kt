@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.data
 
 import android.content.Context
 import android.os.Bundle
@@ -15,7 +15,7 @@ import audio.litz.native.Settings
 import audio.litz.native.isCaptureSource
 import kotlinx.coroutines.flow.first
 
-private val Context.preferences by preferencesDataStore("preferences")
+internal val Context.preferences by preferencesDataStore("preferences")
 
 internal fun Settings.toBundle(): Bundle =
     Bundle().apply {

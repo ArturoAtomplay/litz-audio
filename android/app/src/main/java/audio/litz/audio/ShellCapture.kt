@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.audio
 
 import android.annotation.SuppressLint
 import android.media.AudioAttributes

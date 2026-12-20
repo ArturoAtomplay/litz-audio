@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.discovery
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -12,6 +12,8 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import androidx.annotation.RequiresApi
+import audio.litz.R
+import audio.litz.ui.text
 import kotlin.concurrent.thread
 
 /**

@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.discovery
 
 import audio.litz.native.mdnsHost
 import java.io.IOException

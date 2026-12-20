@@ -1,10 +1,11 @@
-package audio.litz
+package audio.litz.ui
 
 import android.content.Context
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.res.stringResource
+import audio.litz.R
 import audio.litz.native.Failure
 
 /** Text kept as a resource until it is shown, so it follows the current language. */

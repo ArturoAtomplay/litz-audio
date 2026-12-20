@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.ui
 
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode

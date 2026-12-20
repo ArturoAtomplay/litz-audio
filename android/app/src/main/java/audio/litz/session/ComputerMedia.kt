@@ -1,9 +1,10 @@
-package audio.litz
+package audio.litz.session
 
 import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import audio.litz.R
 import audio.litz.native.MediaAction
 import audio.litz.native.MediaState
 import audio.litz.native.MediaStatus

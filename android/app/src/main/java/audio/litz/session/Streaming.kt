@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.session
 
 import audio.litz.native.Listen
 import audio.litz.native.Settings

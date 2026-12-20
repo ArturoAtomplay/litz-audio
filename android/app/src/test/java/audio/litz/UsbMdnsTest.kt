@@ -1,5 +1,6 @@
 package audio.litz
 
+import audio.litz.discovery.UsbMdns
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test

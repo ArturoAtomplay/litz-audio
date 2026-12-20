@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.ui
 
 import android.content.Intent
 import androidx.compose.foundation.layout.Arrangement
@@ -34,10 +34,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import audio.litz.R
 import audio.litz.native.DesktopRoutes
 import audio.litz.native.Listen
 import audio.litz.native.Route
 import audio.litz.native.Settings
+import audio.litz.session.PhoneAudio
 
 @Composable
 internal fun MicrophoneCard(

@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.discovery
 
 import java.net.Inet4Address
 import java.net.NetworkInterface

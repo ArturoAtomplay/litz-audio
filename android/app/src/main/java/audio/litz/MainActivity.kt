@@ -23,7 +23,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import audio.litz.discovery.DebuggingSetup
+import audio.litz.discovery.VERSION
 import audio.litz.native.Settings
+import audio.litz.session.SessionViewModel
+import audio.litz.session.streaming
+import audio.litz.ui.DevicesApp
+import audio.litz.ui.LitzTheme
+import audio.litz.ui.UiText
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {

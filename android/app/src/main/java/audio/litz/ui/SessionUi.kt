@@ -1,4 +1,4 @@
-package audio.litz
+package audio.litz.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
@@ -7,6 +7,9 @@ import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
+import audio.litz.BuildConfig
+import audio.litz.R
+import audio.litz.discovery.VERSION
 import audio.litz.native.AudioInfo
 import audio.litz.native.DesktopRoutes
 import audio.litz.native.RecoveryPolicy
@@ -14,6 +17,8 @@ import audio.litz.native.Route
 import audio.litz.native.SessionState
 import audio.litz.native.Status
 import audio.litz.native.VoiceRuntime
+import audio.litz.session.SessionStatus
+import audio.litz.session.UiState
 import java.util.Locale
 
 internal class Snapshot(session: SessionStatus) {

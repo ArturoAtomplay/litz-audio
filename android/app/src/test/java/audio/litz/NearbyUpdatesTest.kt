@@ -5,6 +5,9 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
+import audio.litz.discovery.NearbyComputer
+import audio.litz.discovery.NearbyDiscovery
+import audio.litz.discovery.PROTOCOL_VERSION
 import java.net.InetAddress
 import java.util.concurrent.Executor
 import org.junit.Assert.assertEquals

@@ -1,5 +1,6 @@
 package audio.litz
 
+import audio.litz.discovery.UsbSubnet
 import audio.litz.native.Direction
 import audio.litz.native.Failure
 import audio.litz.native.Listen
@@ -7,6 +8,9 @@ import audio.litz.native.RecoveryPolicy
 import audio.litz.native.SessionState
 import audio.litz.native.Settings
 import audio.litz.native.Status
+import audio.litz.session.SessionStatus
+import audio.litz.ui.Snapshot
+import audio.litz.ui.UiText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
