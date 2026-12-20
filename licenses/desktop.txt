@@ -1580,7 +1580,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License
-Used by: rustls 0.23.48
+Used by: rustls 0.23.49
 --------------------------------------------------------------------------------
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
@@ -2604,7 +2604,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 MIT License
-Used by: zbus 6.6.0, zbus_macros 6.6.0, zbus_utils 6.2.0
+Used by: zbus 6.7.0, zbus_macros 6.8.0, zbus_utils 6.2.0
 --------------------------------------------------------------------------------
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -2715,7 +2715,38 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License
-Used by: zruntime 0.2.2
+Used by: zocket 0.2.1
+--------------------------------------------------------------------------------
+Copyright (c) 2026 Zeeshan Ali Khan & zocket contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+MIT License
+Used by: zruntime 0.2.5
 --------------------------------------------------------------------------------
 Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
 
@@ -3108,7 +3139,7 @@ SOFTWARE.
 
 ================================================================================
 MIT License
-Used by: mdns-sd 0.22.1
+Used by: mdns-sd 0.23.0
 --------------------------------------------------------------------------------
 MIT License
 
@@ -3254,7 +3285,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 MIT License
-Used by: tokio 1.54.1
+Used by: tokio 1.54.2
 --------------------------------------------------------------------------------
 MIT License
 
