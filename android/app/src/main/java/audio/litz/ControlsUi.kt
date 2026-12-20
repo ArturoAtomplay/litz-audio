@@ -12,14 +12,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -196,3 +199,31 @@ internal fun quietSliderColors() =
         activeTickColor = Color.Transparent,
         inactiveTickColor = Color.Transparent,
     )
+
+@Composable
+internal fun Notice(text: String, error: Boolean = false) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color =
+            if (error) MaterialTheme.colorScheme.errorContainer
+            else MaterialTheme.colorScheme.surfaceVariant,
+        contentColor =
+            if (error) MaterialTheme.colorScheme.onErrorContainer
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+        shape = RoundedCornerShape(20.dp),
+    ) {
+        Text(text, Modifier.padding(16.dp))
+    }
+}
+
+@Composable
+internal fun ChoiceCard(name: String, state: String, enabled: Boolean, action: () -> Unit) {
+    OutlinedCard(
+        onClick = action,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+    ) {
+        SettingValue(name, state, enabled = enabled)
+    }
+}
