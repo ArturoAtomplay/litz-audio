@@ -9,6 +9,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import audio.litz.native.AudioInfo
 import audio.litz.native.DesktopRoutes
+import audio.litz.native.RecoveryPolicy
 import audio.litz.native.Route
 import audio.litz.native.SessionState
 import audio.litz.native.Status
@@ -21,8 +22,8 @@ internal class Snapshot(session: SessionStatus) {
     val state: SessionState = status?.state ?: SessionState.IDLE
     val connected = state == SessionState.AUTHENTICATED || state == SessionState.STREAMING
     val endpoint: String? = status?.connectedEndpoint
-    val reconnectAllowed = status?.reconnectAllowed ?: true
-    val revoked = status?.revoked == true
+    val reconnectAllowed = status?.let { it.recovery == RecoveryPolicy.AUTOMATIC } ?: true
+    val revoked = status?.recovery == RecoveryPolicy.PAIR_AGAIN
     val owner = status?.owner?.takeUnless { it.isBlank() }
     val generation: ULong = status?.ownershipGeneration ?: 0u
     val owned = status?.owned == true
@@ -162,7 +163,8 @@ internal fun diagnostics(context: Context, ui: UiState, status: Snapshot): List<
                 else
                     listOfNotNull(
                         statusLabel to
-                            if (ui.settings.muted) text(R.string.diagnostics_muted) else on,
+                            if (ui.settings.microphone.muted) text(R.string.diagnostics_muted)
+                            else on,
                         text(R.string.recording_mode) to
                             recordingModeDescription(context, ui.settings.source, status),
                         status.routes?.voiceRuntime?.let {

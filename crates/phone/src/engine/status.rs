@@ -20,11 +20,19 @@ pub struct Direction {
     pub error: Option<Failure>,
 }
 
+/// Whether a dropped connection may be retried automatically, waits for the
+/// person, or needs pairing again because the computer forgot this phone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum RecoveryPolicy {
+    Automatic,
+    Manual,
+    PairAgain,
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct Status {
     pub state: SessionState,
-    pub reconnect_allowed: bool,
-    pub revoked: bool,
+    pub recovery: RecoveryPolicy,
     pub enrolled: bool,
     pub desktop: SocketAddr,
     pub connected_endpoint: Option<SocketAddr>,
@@ -78,7 +86,6 @@ pub(super) struct Latest {
     pub(super) status: Option<Status>,
     pub(super) closed: bool,
 }
-
 impl Published {
     /// Publishes `status` if its settled part changed, and returns the version it carries.
     pub(super) fn offer(&self, status: Status) -> u64 {

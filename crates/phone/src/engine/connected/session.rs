@@ -56,8 +56,8 @@ impl Connected {
         self.refresh_routes().await?;
         let old = &self.media.settings;
         let can_preserve_audio = self.media.audio.is_some()
-            && old.mic == desired.mic
-            && old.muted == desired.muted
+            && old.microphone.enabled == desired.microphone.enabled
+            && old.microphone.muted == desired.microphone.muted
             && old.source == desired.source
             && old.input == desired.input
             && old.output == desired.output;
@@ -87,7 +87,7 @@ impl Connected {
         self.acquire(None).await?;
         let response = self.rpc(message).await?;
         self.refresh_routes().await?;
-        if self.media.settings.listen == Listen::Off && !self.media.settings.mic {
+        if self.media.settings.listen == Listen::Off && !self.media.settings.microphone.enabled {
             self.release().await?;
         }
         Ok(refusal(&response))
@@ -106,7 +106,7 @@ impl Connected {
                 return Err(Failure::UnexpectedReply.into());
             }
         }
-        self.media.settings.mic = false;
+        self.media.settings.microphone.enabled = false;
         self.media.settings.listen = Listen::Off;
         Ok(())
     }

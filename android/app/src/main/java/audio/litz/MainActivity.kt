@@ -84,7 +84,7 @@ class MainActivity : ComponentActivity() {
                         pending = null
                         val lan = !needsLocalNetwork()
                         val mic =
-                            next?.mic != true ||
+                            next?.microphone?.enabled != true ||
                                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                                     PackageManager.PERMISSION_GRANTED
                         if (lan && mic) {
@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val needed = buildList {
                         if (
-                            settings?.mic == true &&
+                            settings?.microphone?.enabled == true &&
                                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
                                     PackageManager.PERMISSION_GRANTED
                         )

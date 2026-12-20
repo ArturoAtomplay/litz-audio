@@ -2,7 +2,7 @@ use super::connected::rpc::{connect, refusal};
 use super::connected::{Connected, Handoff};
 use super::settings::{Listen, Settings};
 use super::shared::Shared;
-use super::status::{Direction, Published, SessionState, Status, StatusUpdate};
+use super::status::{Direction, Published, RecoveryPolicy, SessionState, Status, StatusUpdate};
 use super::{Command, Request};
 use crate::Identity;
 use crate::audio::Audio;
@@ -121,11 +121,11 @@ impl Supervisor {
     }
 
     fn active(&self) -> bool {
-        self.desired.mic || self.desired.listen != Listen::Off
+        self.desired.microphone.enabled || self.desired.listen != Listen::Off
     }
 
     fn stop_wanting_audio(&mut self) {
-        self.desired.mic = false;
+        self.desired.microphone.enabled = false;
         self.desired.listen = Listen::Off;
         self.handoff = None;
         self.retry = None;
@@ -175,8 +175,11 @@ impl Supervisor {
         let listening_computer = c.is_some_and(|c| c.media().is_listening());
         Status {
             state,
-            reconnect_allowed: self.recovery == Recovery::Automatic,
-            revoked: self.recovery == Recovery::PairAgain,
+            recovery: match self.recovery {
+                Recovery::Automatic => RecoveryPolicy::Automatic,
+                Recovery::Manual => RecoveryPolicy::Manual,
+                Recovery::PairAgain => RecoveryPolicy::PairAgain,
+            },
             enrolled: !self.identity.desktop.is_empty(),
             desktop: self.identity.endpoint,
             connected_endpoint: c.map(Connected::remote_address),
@@ -535,7 +538,7 @@ impl Supervisor {
         }
         let (input, output) = (faults & 1 != 0, faults & 2 != 0);
         if input && self.desired.input != 0 {
-            self.desired.mic = false;
+            self.desired.microphone.enabled = false;
         }
         if output && self.desired.output != 0 {
             self.desired.listen = Listen::Off;
@@ -551,8 +554,9 @@ impl Supervisor {
                 }
             }
             Err(e) => {
-                self.retry_auto_route = (input && self.desired.mic && self.desired.input == 0)
-                    || (output && self.desired.plays() && self.desired.output == 0);
+                self.retry_auto_route =
+                    (input && self.desired.microphone.enabled && self.desired.input == 0)
+                        || (output && self.desired.plays() && self.desired.output == 0);
                 let retry_auto_route = self.retry_auto_route;
                 self.lost(&e, retry_auto_route);
             }

@@ -581,7 +581,11 @@ class SessionViewModel(application: Application) : AndroidViewModel(application)
     }
 
     internal fun mute() {
-        service?.update(mutable.value.settings.copy(muted = true))
+        service?.update(
+            mutable.value.settings.copy(
+                microphone = mutable.value.settings.microphone.copy(muted = true)
+            )
+        )
     }
 
     internal fun applyGains() {

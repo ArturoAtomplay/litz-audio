@@ -24,21 +24,36 @@ impl Listen {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct Settings {
+/// The microphone direction: whether it streams at all, and whether its
+/// stream is silenced while it does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct Microphone {
     #[uniffi(default)]
-    pub mic: bool,
-    pub listen: Listen,
+    pub enabled: bool,
     #[uniffi(default)]
     pub muted: bool,
+}
+
+/// Which side stays silent while audio flows the other way.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct Mutes {
     /// Mutes the computer while the phone listens to it; Litz unmutes it
     /// when listening ends.
     #[uniffi(default)]
-    pub mute_computer: bool,
+    pub computer: bool,
     /// Keeps the phone silent while the computer plays its sound. The app's
     /// capture applies it; the engine only carries it.
     #[uniffi(default)]
-    pub mute_phone: bool,
+    pub phone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct Settings {
+    #[uniffi(default)]
+    pub microphone: Microphone,
+    pub listen: Listen,
+    #[uniffi(default)]
+    pub mutes: Mutes,
     #[uniffi(default = 1.0)]
     pub playback_gain: f32,
     #[uniffi(default)]
@@ -56,15 +71,12 @@ pub struct Settings {
     #[uniffi(default)]
     pub headset_ids: Vec<i32>,
 }
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            mic: false,
+            microphone: Microphone::default(),
             listen: Listen::Off,
-            muted: false,
-            mute_computer: false,
-            mute_phone: false,
+            mutes: Mutes::default(),
             playback_gain: 1.0,
             input: 0,
             source: 0,
@@ -86,8 +98,8 @@ pub fn is_capture_source(source: i32) -> bool {
 /// Whether applying `next` opens, closes or restarts the phone's audio.
 /// Muting keeps the open audio and only stops or starts the mic stream.
 #[uniffi::export]
-pub fn changes_audio_path(current: Settings, next: Settings) -> bool {
-    current.mic != next.mic
+pub fn changes_audio_path(current: &Settings, next: &Settings) -> bool {
+    current.microphone.enabled != next.microphone.enabled
         || current.listen != next.listen
         || current.source != next.source
         || current.input != next.input
@@ -113,7 +125,6 @@ impl Settings {
         self.listen == Listen::Computer
     }
 }
-
 pub(super) fn capture_source(settings: &Settings) -> i32 {
     if settings.source == 0 {
         if settings.raw_supported { 9 } else { 6 }
@@ -121,7 +132,6 @@ pub(super) fn capture_source(settings: &Settings) -> i32 {
         settings.source
     }
 }
-
 pub(super) fn capture_sources(settings: &Settings) -> Vec<i32> {
     let source = capture_source(settings);
     let mut sources = vec![source];
@@ -140,12 +150,12 @@ pub(super) fn stream_restarts(
     desired: &Settings,
     missing_codec: [bool; 2],
 ) -> [bool; 2] {
-    let source_changed = old.mic && capture_source(old) != capture_source(desired);
+    let source_changed = old.microphone.enabled && capture_source(old) != capture_source(desired);
     [
-        desired.mic
-            && !desired.muted
-            && (old.mic != desired.mic
-                || old.muted != desired.muted
+        desired.microphone.enabled
+            && !desired.microphone.muted
+            && (old.microphone.enabled != desired.microphone.enabled
+                || old.microphone.muted != desired.microphone.muted
                 || old.input != desired.input
                 || source_changed
                 || missing_codec[0]),
@@ -155,19 +165,21 @@ pub(super) fn stream_restarts(
                 || missing_codec[1]),
     ]
 }
-
 pub(super) fn can_reuse_audio(
     old: &Settings,
     desired: &Settings,
     encoder_present: bool,
     listening_present: bool,
 ) -> bool {
-    old.mic == desired.mic
+    old.microphone.enabled == desired.microphone.enabled
         && old.listen == desired.listen
-        && (!old.mic || capture_source(old) == capture_source(desired))
+        && (!old.microphone.enabled || capture_source(old) == capture_source(desired))
         && old.input == desired.input
         && old.output == desired.output
-        && (!desired.mic || desired.muted || encoder_present || old.muted)
+        && (!desired.microphone.enabled
+            || desired.microphone.muted
+            || encoder_present
+            || old.microphone.muted)
         && (desired.listen == Listen::Off || listening_present)
 }
 
@@ -179,14 +191,18 @@ mod tests {
     #[test]
     fn unmute_reuses_duplex_audio_without_a_microphone_encoder() {
         let muted = Settings {
-            mic: true,
-            muted: true,
+            microphone: Microphone {
+                enabled: true,
+                muted: true,
+            },
             listen: Listen::Computer,
             ..Settings::default()
         };
         let unmuted = Settings {
-            mic: true,
-            muted: false,
+            microphone: Microphone {
+                enabled: true,
+                muted: false,
+            },
             ..muted.clone()
         };
         assert!(can_reuse_audio(&muted, &unmuted, false, true));
@@ -203,11 +219,17 @@ mod tests {
             ..Settings::default()
         };
         let duplex = Settings {
-            mic: true,
+            microphone: Microphone {
+                enabled: true,
+                ..Default::default()
+            },
             ..listening.clone()
         };
         let microphone = Settings {
-            mic: true,
+            microphone: Microphone {
+                enabled: true,
+                ..Default::default()
+            },
             ..Settings::default()
         };
         let with = |base: &Settings, change: fn(&mut Settings)| {
@@ -270,13 +292,19 @@ mod tests {
     #[test]
     fn every_stream_the_engine_restarts_counts_as_an_audio_path_change() {
         let base = Settings {
-            mic: true,
+            microphone: Microphone {
+                enabled: true,
+                ..Default::default()
+            },
             listen: Listen::Computer,
             ..Settings::default()
         };
         let changes = [
             Settings {
-                mic: false,
+                microphone: Microphone {
+                    enabled: false,
+                    ..Default::default()
+                },
                 ..base.clone()
             },
             Settings {
@@ -297,22 +325,24 @@ mod tests {
             },
         ];
         for next in changes {
-            assert!(changes_audio_path(base.clone(), next.clone()));
-            assert!(changes_audio_path(next, base.clone()));
+            assert!(changes_audio_path(&base, &next));
+            assert!(changes_audio_path(&next, &base));
         }
         let louder = Settings {
             playback_gain: 0.5,
             reconnect: false,
             ..base.clone()
         };
-        assert!(!changes_audio_path(base.clone(), louder.clone()));
+        assert!(!changes_audio_path(&base, &louder));
         let muted = Settings {
-            mic: true,
-            muted: true,
+            microphone: Microphone {
+                enabled: true,
+                muted: true,
+            },
             ..base.clone()
         };
-        assert!(!changes_audio_path(base.clone(), muted.clone()));
-        assert!(!changes_audio_path(muted, base.clone()));
+        assert!(!changes_audio_path(&base, &muted));
+        assert!(!changes_audio_path(&muted, &base));
         assert!(can_reuse_audio(&base, &louder, true, true));
         assert_eq!(
             stream_restarts(&base, &louder, [false, false]),
@@ -351,7 +381,7 @@ mod tests {
     #[test]
     fn defaults_are_stopped_raw_and_gains_are_bounded() {
         let s = Settings::default();
-        assert!(!s.mic && s.listen == Listen::Off && s.reconnect);
+        assert!(!s.microphone.enabled && s.listen == Listen::Off && s.reconnect);
         assert_eq!(sanitize(0.25), 0.25);
         assert_eq!(sanitize(f32::NAN), 0.0);
         assert_eq!(sanitize(1.5), 1.0);
@@ -371,11 +401,14 @@ mod tests {
             for listen in [Listen::Off, Listen::Computer, Listen::Phone] {
                 for raw_supported in [false, true] {
                     let settings = Settings {
-                        mic: true,
+                        microphone: Microphone {
+                            enabled: true,
+                            ..Default::default()
+                        },
                         source,
                         listen,
                         raw_supported,
-                        ..Settings::default()
+                        ..Default::default()
                     };
                     settings.validate().unwrap();
                     let sources = capture_sources(&settings);

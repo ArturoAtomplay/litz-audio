@@ -301,7 +301,7 @@ class SessionService : Service() {
                     // sticky restart, remote command, or notification can enable mic
                     // or capture the phone's playback.
                     require(settings.streaming)
-                    if (settings.mic)
+                    if (settings.microphone.enabled)
                         require(
                             checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                                 PackageManager.PERMISSION_GRANTED
@@ -314,7 +314,9 @@ class SessionService : Service() {
                 }
             }
             STOP -> update(desired.stopped())
-            MUTE -> if (active && desired.mic) update(desired.copy(muted = true))
+            MUTE ->
+                if (active && desired.microphone.enabled)
+                    update(desired.copy(microphone = desired.microphone.copy(muted = true)))
             MUTE_COMPUTER -> if (active) muteComputer(true)
             UNMUTE_COMPUTER -> if (active) muteComputer(false)
             PLAY -> if (active) mediaControl(MediaAction.PLAY)
@@ -328,7 +330,7 @@ class SessionService : Service() {
     @RequiresApi(29)
     private fun serviceTypes(s: Settings): Int {
         var types = 0
-        if (s.mic && Build.VERSION.SDK_INT >= 30)
+        if (s.microphone.enabled && Build.VERSION.SDK_INT >= 30)
             types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         when (s.listen) {
             Listen.COMPUTER,
@@ -446,13 +448,13 @@ class SessionService : Service() {
             return
         }
         capture?.let {
-            it.phoneSounds(!desired.mutePhone)
+            it.phoneSounds(!desired.mutes.phone)
             return
         }
         capture =
             ShellAudio(
                 WirelessDebugging(this),
-                phoneSounds = !desired.mutePhone,
+                phoneSounds = !desired.mutes.phone,
                 deliver = { pcm -> synchronized(lifetime) { engine?.phoneAudio(pcm) } },
                 onStopped = { reason ->
                     if (desired.listen == Listen.PHONE)
@@ -481,7 +483,7 @@ class SessionService : Service() {
         media.update(
             status?.desktopRoutes?.name ?: getString(R.string.app_name),
             status?.media,
-            desired.muteComputer,
+            desired.mutes.computer,
             ComputerMedia.Labels(
                 mute = getString(R.string.notification_mute_computer),
                 unmute = getString(R.string.notification_unmute_computer),
@@ -610,7 +612,9 @@ class SessionService : Service() {
             listOf(status?.microphone, status?.listening).mapIndexed { index, direction ->
                 direction?.error?.let { failureText(it, index) }
                     ?: error?.takeIf {
-                        !reachable && if (index == 0) desired.mic else desired.listen != Listen.OFF
+                        !reachable &&
+                            if (index == 0) desired.microphone.enabled
+                            else desired.listen != Listen.OFF
                     }
                     ?: mutable.value.directionErrors[index].takeIf { direction?.running != true }
             }
@@ -696,7 +700,7 @@ class SessionService : Service() {
 
     /** Saves the choice to mute the computer while listening, and applies it at once. */
     private fun muteComputer(muted: Boolean) {
-        val next = desired.copy(muteComputer = muted)
+        val next = desired.copy(mutes = desired.mutes.copy(computer = muted))
         val before = desired
         scope.launch { Preferences(this@SessionService).writeChanged(before, next) }
         update(next)
@@ -767,7 +771,7 @@ class SessionService : Service() {
 
     private fun fail(message: UiText) {
         stopGeneration++
-        desired = desired.stopped().copy(muted = false)
+        desired = desired.stopped().let { it.copy(microphone = it.microphone.copy(muted = false)) }
         active = false
         controlConnected = false
         synchronized(lifetime) { engine?.cancel() }
@@ -821,7 +825,7 @@ class SessionService : Service() {
         val microphone =
             when {
                 snapshot.running(0) -> R.string.diagnostics_on
-                s.muted && snapshot.connected -> R.string.diagnostics_muted
+                s.microphone.muted && snapshot.connected -> R.string.diagnostics_muted
                 else -> R.string.diagnostics_off
             }
         val listen = if (snapshot.running(1)) R.string.diagnostics_on else R.string.diagnostics_off
@@ -845,7 +849,7 @@ class SessionService : Service() {
         val media = computerMedia
         if (media == null) {
             builder.addAction(button(null, R.string.notification_stop, STOP, 1))
-            if (s.mic && !s.muted)
+            if (s.microphone.enabled && !s.microphone.muted)
                 builder.addAction(button(null, R.string.notification_mute, MUTE, 2))
             return builder.build()
         }
@@ -863,7 +867,7 @@ class SessionService : Service() {
                 add(button(R.drawable.ic_media_next, R.string.media_next, NEXT, 6))
         }
         val extra = buildList {
-            if (s.muteComputer)
+            if (s.mutes.computer)
                 add(
                     button(
                         R.drawable.ic_speaker_off,

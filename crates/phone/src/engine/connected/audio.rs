@@ -12,12 +12,12 @@ use std::time::Instant;
 
 impl Connected {
     pub(crate) async fn apply(&mut self, desired: &Settings) -> Result<()> {
-        let mute_changed = self.media.settings.mute_computer != desired.mute_computer;
+        let mute_changed = self.media.settings.mutes.computer != desired.mutes.computer;
         self.apply_audio(desired).await?;
         // A listening start already asked; this covers a change while listening.
         if mute_changed && self.running[1].is_some_and(|running| running.stream == Stream::Playback)
         {
-            self.mute_computer(desired.mute_computer).await?;
+            self.mute_computer(desired.mutes.computer).await?;
         }
         Ok(())
     }
@@ -30,7 +30,7 @@ impl Connected {
     }
 
     async fn apply_audio(&mut self, desired: &Settings) -> Result<()> {
-        if !desired.mic && desired.listen == Listen::Off {
+        if !desired.microphone.enabled && desired.listen == Listen::Off {
             return self.release().await;
         }
         self.acquire(desired.takeover).await?;
@@ -51,8 +51,10 @@ impl Connected {
                 listening_present,
             );
         if reusable {
-            if desired.mic && self.media.settings.muted != desired.muted {
-                if desired.muted {
+            if desired.microphone.enabled
+                && self.media.settings.microphone.muted != desired.microphone.muted
+            {
+                if desired.microphone.muted {
                     self.mute().await?;
                 } else {
                     self.unmute().await?;
@@ -61,7 +63,10 @@ impl Connected {
             self.media.settings = desired.clone();
             return Ok(());
         }
-        let wanted = [desired.mic && !desired.muted, desired.listen != Listen::Off];
+        let wanted = [
+            desired.microphone.enabled && !desired.microphone.muted,
+            desired.listen != Listen::Off,
+        ];
         self.stop_restarted(desired, wanted).await?;
         self.media.settings = desired.clone();
         self.direction_errors = [None, None];
@@ -88,7 +93,7 @@ impl Connected {
                 if !enabled[1] {
                     return Err(Failure::Refused.into());
                 }
-                self.media.settings.mic = false;
+                self.media.settings.microphone.enabled = false;
                 return Ok(());
             }
             let source = capture_source(desired);
@@ -97,7 +102,7 @@ impl Connected {
         audio.set_playback_gain(desired.playback_gain);
         audio.start()?;
         self.media.last_capture_at = Instant::now();
-        self.media.settings.mic = enabled[0];
+        self.media.settings.microphone.enabled = enabled[0];
         if !enabled[1] {
             self.media.settings.listen = Listen::Off;
         }
@@ -242,7 +247,7 @@ impl Connected {
         match self.rpc(Message::Start(config)).await? {
             Message::Status { running, .. } if running[stream.index()] == Some(config) => {
                 // Every listening start asks again, so a reconnection mutes too.
-                if stream == Stream::Playback && self.media.settings.mute_computer {
+                if stream == Stream::Playback && self.media.settings.mutes.computer {
                     self.mute_computer(true).await?;
                 }
                 Ok(Ok(config))

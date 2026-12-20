@@ -9,6 +9,8 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import audio.litz.native.Listen
+import audio.litz.native.Microphone
+import audio.litz.native.Mutes
 import audio.litz.native.Settings
 import audio.litz.native.isCaptureSource
 import kotlinx.coroutines.flow.first
@@ -17,11 +19,11 @@ private val Context.preferences by preferencesDataStore("preferences")
 
 internal fun Settings.toBundle(): Bundle =
     Bundle().apply {
-        putBoolean("mic", mic)
+        putBoolean("mic", microphone.enabled)
         putString("listen", listen.name)
-        putBoolean("muted", muted)
-        putBoolean("mute_computer", muteComputer)
-        putBoolean("mute_phone", mutePhone)
+        putBoolean("muted", microphone.muted)
+        putBoolean("mute_computer", mutes.computer)
+        putBoolean("mute_phone", mutes.phone)
         putFloat("playback_gain", playbackGain)
         putInt("input", input)
         putInt("source", source)
@@ -34,11 +36,14 @@ internal fun Settings.toBundle(): Bundle =
 
 internal fun settingsFrom(bundle: Bundle): Settings =
     Settings(
-        mic = bundle.getBoolean("mic"),
+        microphone =
+            Microphone(enabled = bundle.getBoolean("mic"), muted = bundle.getBoolean("muted")),
         listen = bundle.getString("listen")?.let(Listen::valueOf) ?: Listen.OFF,
-        muted = bundle.getBoolean("muted"),
-        muteComputer = bundle.getBoolean("mute_computer"),
-        mutePhone = bundle.getBoolean("mute_phone"),
+        mutes =
+            Mutes(
+                computer = bundle.getBoolean("mute_computer"),
+                phone = bundle.getBoolean("mute_phone"),
+            ),
         playbackGain = bundle.getFloat("playback_gain", 1f),
         input = bundle.getInt("input"),
         source = bundle.getInt("source"),
@@ -85,8 +90,7 @@ internal class Preferences(private val context: Context) {
             listen = Listen.OFF,
             playbackGain = p[playbackGain]?.takeIf(Float::isFinite)?.coerceIn(0f, 2f) ?: 1f,
             reconnect = p[reconnect] ?: true,
-            muteComputer = p[muteComputer] ?: false,
-            mutePhone = p[mutePhone] ?: false,
+            mutes = Mutes(computer = p[muteComputer] ?: false, phone = p[mutePhone] ?: false),
             source = p[source]?.takeIf(::isCaptureSource) ?: 0,
         )
     }
@@ -107,8 +111,9 @@ internal class Preferences(private val context: Context) {
             if (before.source != after.source) p[source] = after.source
             if (before.playbackGain != after.playbackGain) p[playbackGain] = after.playbackGain
             if (before.reconnect != after.reconnect) p[reconnect] = after.reconnect
-            if (before.muteComputer != after.muteComputer) p[muteComputer] = after.muteComputer
-            if (before.mutePhone != after.mutePhone) p[mutePhone] = after.mutePhone
+            if (before.mutes.computer != after.mutes.computer)
+                p[muteComputer] = after.mutes.computer
+            if (before.mutes.phone != after.mutes.phone) p[mutePhone] = after.mutes.phone
         }
     }
 }

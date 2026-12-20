@@ -157,7 +157,7 @@ impl Engine {
     /// Queues the phone's own playback, 16-bit little-endian stereo at 48 kHz,
     /// while listening sends it to the computer. What does not fit is dropped;
     /// called from the app's capture thread, it never waits for the engine.
-    pub fn phone_audio(&self, pcm: Vec<u8>) {
+    pub fn phone_audio(&self, pcm: &[u8]) {
         {
             let mut producer = self.feed.producer.lock().unwrap();
             let samples = pcm.as_chunks::<2>().0;
@@ -253,9 +253,11 @@ impl Drop for Engine {
 mod tests {
     use super::connected::Connected;
     use super::connected::rpc::connect;
+    use super::settings::Microphone;
 
     use super::settings::Listen;
 
+    use super::status::RecoveryPolicy;
     use super::status::SessionState;
 
     use super::*;
@@ -526,7 +528,7 @@ mod tests {
         };
         assert!(connected.start_stream(Stream::Playback).await?.is_ok());
         assert!(!asked_to_mute(), "the option is off");
-        connected.media_mut().settings_mut().mute_computer = true;
+        connected.media_mut().settings_mut().mutes.computer = true;
         assert!(connected.start_stream(Stream::Playback).await?.is_ok());
         assert!(asked_to_mute(), "a listening start with the option on");
         Ok(())
@@ -552,14 +554,14 @@ mod tests {
                 [sample.to_le_bytes(), sample.to_le_bytes()].concat()
             })
             .collect();
-        engine.phone_audio(tone);
+        engine.phone_audio(&tone);
         let packet = datagrams.recv_timeout(Duration::from_secs(5))?;
         assert_eq!(&packet[2..4], &3u16.to_be_bytes(), "a Phone stream packet");
         let status = engine.stop().map_err(|e| format!("{e:?}"))?.status;
         assert!(!status.listening.running);
         std::thread::sleep(Duration::from_millis(100));
         while datagrams.try_recv().is_ok() {}
-        engine.phone_audio(vec![0; FRAME * 4]);
+        engine.phone_audio(&vec![0; FRAME * 4]);
         assert!(
             datagrams.recv_timeout(Duration::from_millis(300)).is_err(),
             "nothing is sent once listening stops"
@@ -579,7 +581,10 @@ mod tests {
             (true, Listen::Phone, true),
         ] {
             let settings = Settings {
-                mic,
+                microphone: Microphone {
+                    enabled: mic,
+                    ..Default::default()
+                },
                 listen,
                 reconnect,
                 ..Settings::default()
@@ -589,10 +594,10 @@ mod tests {
             assert!(status.error.is_some());
             if reconnect {
                 assert_eq!(status.state, SessionState::Reconnecting);
-                assert!(status.reconnect_allowed);
+                assert_eq!(status.recovery, RecoveryPolicy::Automatic);
             }
             let status = engine.stop().unwrap().status;
-            assert!(!status.desired.mic && status.desired.listen == Listen::Off);
+            assert!(!status.desired.microphone.enabled && status.desired.listen == Listen::Off);
             assert_eq!(status.state, SessionState::Idle);
         }
         engine.cancel();

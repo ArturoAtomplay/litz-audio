@@ -8,6 +8,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 
 /**
@@ -19,7 +20,7 @@ import java.util.concurrent.Executors
 internal class ShellAudio(
     private val debugging: WirelessDebugging,
     phoneSounds: Boolean,
-    private val deliver: (ByteArray) -> Unit,
+    private val deliver: (ByteBuffer) -> Unit,
     onStopped: (UiText) -> Unit,
 ) {
     @Volatile private var running = true
@@ -77,9 +78,13 @@ internal class ShellAudio(
         socket.outputStream.write(byteArrayOf(ShellCapture.CAPTURE.toByte(), request(phoneSounds)))
         if (input.read() != ShellCapture.CAPTURING) throw IOException("refused")
         // The engine copies each block before deliver returns.
-        val block = ByteArray(ShellCapture.BLOCK)
+        val scratch = ByteArray(ShellCapture.BLOCK)
+        val block = ByteBuffer.allocateDirect(ShellCapture.BLOCK)
         while (true) {
-            input.readFully(block)
+            input.readFully(scratch)
+            block.clear()
+            block.put(scratch)
+            block.flip()
             deliver(block)
         }
     }

@@ -559,12 +559,17 @@ private fun MicrophoneCard(
     DirectionCard(
         stringResource(R.string.microphone),
         stringResource(R.string.microphone_description),
-        settings.mic,
+        settings.microphone.enabled,
         status.error(0),
         busy,
         toggle = { on ->
             start(
-                settings.copy(mic = on, muted = false, input = 0, output = 0, takeover = takeover)
+                settings.copy(
+                    microphone = settings.microphone.copy(enabled = on, muted = false),
+                    input = 0,
+                    output = 0,
+                    takeover = takeover,
+                )
             )
         },
     ) {
@@ -572,10 +577,16 @@ private fun MicrophoneCard(
             stringResource(R.string.mute),
             stringResource(R.string.mute_description),
             enabled = !busy && takeover == null,
-            onClick = { start(settings.copy(muted = !settings.muted)) },
+            onClick = {
+                start(
+                    settings.copy(
+                        microphone = settings.microphone.copy(muted = !settings.microphone.muted)
+                    )
+                )
+            },
         ) {
             Switch(
-                checked = settings.muted,
+                checked = settings.microphone.muted,
                 onCheckedChange = null,
                 enabled = !busy && takeover == null,
             )
@@ -649,10 +660,16 @@ private fun ListenCard(
                     stringResource(R.string.mute_phone),
                     stringResource(R.string.mute_phone_description),
                     enabled = !busy && !status.inUse,
-                    onClick = { start(settings.copy(mutePhone = !settings.mutePhone)) },
+                    onClick = {
+                        start(
+                            settings.copy(
+                                mutes = settings.mutes.copy(phone = !settings.mutes.phone)
+                            )
+                        )
+                    },
                 ) {
                     Switch(
-                        checked = settings.mutePhone,
+                        checked = settings.mutes.phone,
                         onCheckedChange = null,
                         enabled = !busy && !status.inUse,
                     )
@@ -672,10 +689,16 @@ private fun ListenCard(
                     stringResource(R.string.mute_computer),
                     stringResource(R.string.mute_computer_description),
                     enabled = !busy && !status.inUse,
-                    onClick = { start(settings.copy(muteComputer = !settings.muteComputer)) },
+                    onClick = {
+                        start(
+                            settings.copy(
+                                mutes = settings.mutes.copy(computer = !settings.mutes.computer)
+                            )
+                        )
+                    },
                 ) {
                     Switch(
-                        checked = settings.muteComputer,
+                        checked = settings.mutes.computer,
                         onCheckedChange = null,
                         enabled = !busy && !status.inUse,
                     )

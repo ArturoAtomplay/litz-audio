@@ -5,7 +5,8 @@ import audio.litz.native.Settings
 
 /** Whether anything streams: the microphone, or listening either way. */
 internal val Settings.streaming: Boolean
-    get() = mic || listen != Listen.OFF
+    get() = microphone.enabled || listen != Listen.OFF
 
 /** These settings with nothing streaming. */
-internal fun Settings.stopped(): Settings = copy(mic = false, listen = Listen.OFF)
+internal fun Settings.stopped(): Settings =
+    copy(microphone = microphone.copy(enabled = false), listen = Listen.OFF)
