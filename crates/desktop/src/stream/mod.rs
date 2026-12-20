@@ -1,12 +1,8 @@
-use crate::audio::hold::{Hold, Muting, OutputMute};
+use crate::audio::hold::Hold;
 use crate::audio::voice::{Level, Worker};
-use crate::log::{info, warning};
 use crate::media::Media;
 use crate::pairing::Hub;
-use crate::server::{
-    CaptureRoute, Pending, PhonePort, Ports, capture_active, desktop_routes, find_endpoint, hold,
-    install_capture, inventory, listed, open_capture, play_phone, remember_label, routes,
-};
+use crate::server::{CaptureRoute, Pending, PhonePort, Ports, desktop_routes, find_endpoint};
 use litz_core::{
     media::{
         codec::Encoder,
@@ -15,11 +11,11 @@ use litz_core::{
     optional,
     pcm::PcmProducer,
     protocol::{
-        Code, Config, DesktopRoutes, Endpoint, FRAME, MAX_DATAGRAM, Message, OutputState, Record,
-        Route, Stream, VoiceRuntime, VoiceSettings,
+        Code, Config, DesktopRoutes, Endpoint, FRAME, MAX_DATAGRAM, Message, Record, Route,
+        VoiceRuntime, VoiceSettings,
     },
     session::Session,
-    transport::{self, Control, MediaSender, Result},
+    transport::{Control, MediaSender, Result},
     wake::WakeListener,
 };
 use std::{
@@ -28,6 +24,10 @@ use std::{
 };
 use tokio::task::{JoinError, JoinHandle};
 
+mod pump;
+mod requests;
+mod routes;
+mod voice;
 pub enum Exit {
     Released(u32),
     Unpaired,
@@ -302,98 +302,6 @@ impl<'a> Streaming<'a> {
         }
     }
 
-    /// The listened output's mute, while listening.
-    fn output_mute(&self) -> Option<OutputMute> {
-        self.encoder.as_ref()?;
-        *self.ports.capture.as_ref()?.output.borrow()
-    }
-
-    fn output_state(&self) -> Option<OutputState> {
-        self.output_mute().map(OutputMute::state)
-    }
-
-    fn wanted_hold(&self) -> Option<Hold> {
-        self.encoder.as_ref()?;
-        if !self.mute_output {
-            return None;
-        }
-        Some(Hold {
-            output: self.ports.output()?,
-        })
-    }
-
-    /// Once the person unmutes the computer themselves, the phone's request
-    /// to mute it no longer stands.
-    fn output_changed(&mut self) {
-        if self.mute_output
-            && self
-                .output_mute()
-                .is_some_and(|mute| mute.muting == Muting::Overridden)
-        {
-            info!("the computer was unmuted on the computer");
-            self.mute_output = false;
-        }
-    }
-
-    /// Tells the audio thread what listening wants of its output. A failure
-    /// is not retried: the next change of what listening wants sends it again.
-    async fn update_hold(&mut self) {
-        let wanted = self.wanted_hold();
-        if self.route_work.is_some() || wanted == self.hold {
-            return;
-        }
-        if let Err(error) = hold(self.ports, wanted.clone()).await {
-            warning!("could not change the listened output: {error}");
-        }
-        self.hold = wanted;
-    }
-
-    /// Undoes the hold when the session ends. A save still running would
-    /// otherwise land after the one that forgets the held output.
-    async fn release_output(&mut self) {
-        match self.route_work.take() {
-            Some(RouteWork::PlayPhone { task, .. }) => {
-                if let Ok(Some(_)) = task.await
-                    && let Err(error) = play_phone(self.ports, None).await
-                {
-                    warning!("could not stop playing the phone: {error}");
-                }
-            }
-            Some(RouteWork::SaveHeld { task }) => {
-                if let Err(error) = task.await {
-                    warning!("could not save the muted output: {error}");
-                }
-            }
-            _ => (),
-        }
-        if self.hold.take().is_some()
-            && let Err(error) = hold(self.ports, None).await
-        {
-            warning!("could not restore the listened output: {error}");
-        }
-        if self.ports.held_output.take().is_some()
-            && let Err(error) = save(self.ports.settings()).await
-        {
-            warning!("could not save settings: {error}");
-        }
-    }
-
-    /// Saves which output Litz holds muted, so a later litzd unmutes it.
-    fn save_held_output(&mut self) {
-        let held = self
-            .output_mute()
-            .filter(|mute| mute.muting == Muting::Held)
-            .and_then(|_| self.ports.output());
-        let saving_voice = matches!(self.voice_change, Some(VoiceChange::Committing { .. }));
-        if self.route_work.is_some() || saving_voice || held == self.ports.held_output {
-            return;
-        }
-        self.ports.held_output = held;
-        self.route_work = Some(RouteWork::SaveHeld {
-            task: save(self.ports.settings()),
-        });
-    }
-
     fn status(&self) -> Message {
         Message::Status {
             revision: self.session.revision,
@@ -420,37 +328,6 @@ impl<'a> Streaming<'a> {
         self.reply(request_id, Message::Error { code }).await
     }
 
-    fn drain_capture(&mut self) {
-        if let Some(capture) = &mut self.ports.capture {
-            while capture.samples.pop().is_ok() {}
-        }
-    }
-
-    async fn mic_ready(
-        &mut self,
-        prepared: std::result::Result<std::result::Result<Worker, String>, JoinError>,
-    ) -> Result<()> {
-        let MicStart {
-            request_id, config, ..
-        } = self.mic_start.take().ok_or("missing microphone start")?;
-        let next = match prepared.map_err(|e| e.to_string()).and_then(|r| r) {
-            Ok(worker) => worker,
-            Err(error) => {
-                warning!("microphone voice preparation failed: {error}");
-                return self.error(request_id, Code::Invalid).await;
-            }
-        };
-        retire(self.voice.replace(next));
-        self.receiver = Some(Receiver::try_new(config)?);
-        self.mic.clear();
-        self.ports.reset.store(true, Ordering::Release);
-        self.session.start(config).map_err(|_| "start")?;
-        info!("microphone on");
-        self.reply(request_id, self.status()).await
-    }
-
-    /// Only this loop changes the worker and listening, so checking after
-    /// each event reports every change as it happens.
     async fn publish_runtime(&mut self) -> Result<()> {
         let state = self.voice_runtime();
         let output = self.output_state();
@@ -466,348 +343,6 @@ impl<'a> Streaming<'a> {
         self.reply(0, self.capabilities()).await
     }
 
-    async fn voice_step(&mut self, step: VoiceStep) -> Result<()> {
-        match (self.voice_change.take(), step) {
-            (
-                Some(VoiceChange::Preparing {
-                    request_id,
-                    settings,
-                    expected,
-                    ..
-                }),
-                VoiceStep::Prepared(prepared),
-            ) => {
-                let prepared = prepared.map_err(|e| e.to_string()).and_then(|r| r);
-                self.voice_prepared(request_id, settings, expected, prepared)
-                    .await
-            }
-            (
-                Some(VoiceChange::Committing {
-                    request_id,
-                    settings,
-                    expected,
-                    next,
-                    ..
-                }),
-                VoiceStep::Persisted(persisted),
-            ) => {
-                if self.session.revision != expected {
-                    retire(next);
-                    return self.error(request_id, Code::RevisionConflict).await;
-                }
-                if !matches!(persisted, Ok(Ok(()))) {
-                    retire(next);
-                    return self.error(request_id, Code::Invalid).await;
-                }
-                self.voice_committed(request_id, settings, next).await
-            }
-            _ => Err("voice change out of order".into()),
-        }
-    }
-
-    async fn voice_prepared(
-        &mut self,
-        request_id: u32,
-        settings: VoiceSettings,
-        expected: u64,
-        prepared: std::result::Result<Option<Worker>, String>,
-    ) -> Result<()> {
-        let routing = matches!(self.route_work, Some(RouteWork::Apply { .. }));
-        let next = match prepared {
-            Ok(next) if self.session.revision == expected && !routing => next,
-            Ok(next) => {
-                retire(next);
-                return self.error(request_id, Code::RevisionConflict).await;
-            }
-            Err(_) => return self.error(request_id, Code::Invalid).await,
-        };
-        let saved = crate::settings::Settings {
-            revision: self.next_revision()?,
-            voice: settings,
-            ..self.ports.settings()
-        };
-        let task = tokio::task::spawn_blocking(move || {
-            crate::settings::save(&saved).map_err(|e| e.to_string())
-        });
-        self.voice_change = Some(VoiceChange::Committing {
-            request_id,
-            settings,
-            expected,
-            next,
-            task,
-        });
-        Ok(())
-    }
-
-    async fn voice_committed(
-        &mut self,
-        request_id: u32,
-        settings: VoiceSettings,
-        next: Option<Worker>,
-    ) -> Result<()> {
-        if let Some(mut next) = next {
-            if let Some(old) = &self.voice {
-                next.transition_from(old);
-            }
-            retire(self.voice.replace(next));
-        } else if let Some(current) = &mut self.voice {
-            current.configure(settings);
-        }
-        // Keep the pending PCM tail: dropping it splices the waveform.
-        let revision = self.next_revision()?;
-        self.ports.voice = settings;
-        self.ports.revision = revision;
-        self.session.revision = revision;
-        self.reply(request_id, self.status()).await
-    }
-
-    fn next_revision(&self) -> Result<u64> {
-        Ok(self
-            .ports
-            .revision
-            .checked_add(1)
-            .ok_or("settings revision exhausted")?)
-    }
-
-    fn list_outputs(&mut self, request_id: u32, recover: bool) {
-        self.route_work = Some(RouteWork::Inventory {
-            request_id,
-            recover,
-            task: inventory(self.ports),
-        });
-    }
-
-    fn listed_again(&self, endpoints: &[Endpoint]) -> bool {
-        self.encoder.is_some()
-            && self.ports.capture.is_none()
-            && self
-                .ports
-                .route
-                .output()
-                .is_none_or(|name| find_endpoint(endpoints, name).is_some())
-    }
-
-    async fn route_finished(&mut self, done: RouteDone) -> Result<()> {
-        match (self.route_work.take(), done) {
-            (
-                Some(RouteWork::Inventory {
-                    request_id,
-                    recover,
-                    ..
-                }),
-                RouteDone::Inventory(endpoints),
-            ) => {
-                let back = recover && endpoints.as_ref().is_ok_and(|e| self.listed_again(e));
-                let last = std::mem::take(&mut self.advertised.endpoints);
-                let endpoints = listed(endpoints, last);
-                remember_label(self.ports, &endpoints);
-                self.advertised = routes(self.ports, endpoints);
-                self.advertised.voice_runtime = self.voice_runtime();
-                self.advertised.output = self.output_state();
-                self.reply(request_id, self.capabilities()).await?;
-                if back {
-                    self.reopen(None);
-                }
-                Ok(())
-            }
-            (
-                Some(RouteWork::Apply {
-                    request_id, route, ..
-                }),
-                RouteDone::Apply(applied),
-            ) => {
-                let Some((next, persisted)) = applied? else {
-                    return self.error(request_id, Code::RouteConflict).await;
-                };
-                if let Err(error) = persisted {
-                    warning!("route applied but settings persistence failed: {error}");
-                }
-                self.ports.label = label(&route, &self.advertised.endpoints);
-                self.install(route, next);
-                info!("output set to {}", self.describe());
-                self.ports.revision = self.next_revision()?;
-                self.session.revision = self.ports.revision;
-                self.sender = MediaSender::default();
-                self.reply(request_id, self.status()).await
-            }
-            (Some(RouteWork::Reopen { start, .. }), RouteDone::Reopen(reopened)) => {
-                self.capture_reopened(start.is_none(), reopened).await;
-                if let Some((request_id, config)) = start {
-                    let reply = self.start_playback(config).await?;
-                    self.reply(request_id, reply).await?;
-                }
-                self.list_outputs(0, false);
-                Ok(())
-            }
-            (Some(RouteWork::SaveHeld { .. }), RouteDone::Saved(saved)) => {
-                if let Err(error) = saved {
-                    warning!("could not save the muted output: {error}");
-                }
-                Ok(())
-            }
-            (
-                Some(RouteWork::PlayPhone {
-                    request_id, config, ..
-                }),
-                RouteDone::Playing(opened),
-            ) => {
-                let Some(port) = opened? else {
-                    warning!("cannot play the phone on {}", self.describe());
-                    return self.error(request_id, Code::RouteConflict).await;
-                };
-                self.phone = Some(PhoneAudio::new(Receiver::try_new(config)?, port));
-                self.session.start(config).map_err(|_| "start")?;
-                info!("playing the phone on {}", self.describe());
-                self.reply(request_id, self.status()).await
-            }
-            _ => Err("route work out of order".into()),
-        }
-    }
-
-    fn reopen(&mut self, start: Option<(u32, Config)>) {
-        self.route_work = Some(RouteWork::Reopen {
-            start,
-            task: open_capture(self.ports, self.ports.route.clone()),
-        });
-    }
-
-    fn install(&mut self, route: Route, next: CaptureRoute) {
-        install_capture(self.ports, route, next);
-        self.lost = false;
-        self.captured_frames = 0;
-    }
-
-    /// While listening, a reopened capture starts at once; one that will not
-    /// start is as good as gone.
-    async fn capture_reopened(&mut self, listening: bool, reopened: Result<Option<CaptureRoute>>) {
-        match reopened {
-            Ok(Some(next)) => {
-                self.install(self.ports.route.clone(), next);
-                if !listening {
-                    return;
-                }
-                if capture_active(self.ports, true).await.is_ok() {
-                    info!("capturing {} again", self.describe());
-                } else {
-                    self.drop_capture();
-                }
-            }
-            Ok(None) => self.drop_capture(),
-            Err(error) => {
-                warning!("capture route unavailable: {error}");
-                self.drop_capture();
-            }
-        }
-    }
-
-    async fn request(&mut self, request: Record) -> Result<Option<Exit>> {
-        let id = request.request_id;
-        let message = match request.message {
-            Message::Unpair {} => {
-                let cert = transport::peer_certificate(self.c)?;
-                self.hub.forget(&cert).await?;
-                return Ok(Some(Exit::Unpaired));
-            }
-            Message::Release {} => return Ok(Some(Exit::Released(id))),
-            Message::GetOwnership {} => self.hub.status(self.c),
-            Message::GetState {} => self.status(),
-            Message::Capabilities { .. } => {
-                self.list_outputs(id, false);
-                return Ok(None);
-            }
-            Message::Start(config) => match self.start(id, config).await? {
-                Some(message) => message,
-                None => return Ok(None),
-            },
-            Message::Stop { stream } => self.stop(stream).await?,
-            Message::ApplyVoice {
-                expected_revision,
-                voice,
-            } => match self.apply_voice(id, expected_revision, voice) {
-                Some(message) => message,
-                None => return Ok(None),
-            },
-            Message::ApplySettings {
-                expected_revision,
-                route,
-            } => match self.apply_settings(id, expected_revision, route)? {
-                Some(message) => message,
-                None => return Ok(None),
-            },
-            Message::MuteOutput { muted } => self.mute_output(muted),
-            Message::MediaControl { action } => match &self.media {
-                Some(media) if media.control(action).await => self.status(),
-                Some(_) => Message::Error {
-                    code: Code::Invalid,
-                },
-                None => Message::Error {
-                    code: Code::RouteConflict,
-                },
-            },
-            _ => Message::Error {
-                code: Code::Unsupported,
-            },
-        };
-        self.reply(id, message).await?;
-        Ok(None)
-    }
-
-    /// Returns `None` when the reply is sent later, after the voice worker is ready.
-    async fn start(&mut self, request_id: u32, config: Config) -> Result<Option<Message>> {
-        let error = |code| Ok(Some(Message::Error { code }));
-        if config.stream == Stream::Mic && self.mic_start.is_some() {
-            return error(Code::Busy);
-        }
-        if let Err(code) = self.session.validate_start(config) {
-            return error(code);
-        }
-        if config.stream == Stream::Phone {
-            if let Some(phone) = &mut self.phone {
-                phone.receiver = Receiver::try_new(config)?;
-                self.session.start(config).map_err(|_| "start")?;
-                return Ok(Some(self.status()));
-            }
-            self.route_work = Some(RouteWork::PlayPhone {
-                request_id,
-                config,
-                task: play_phone(self.ports, Some(self.ports.route.clone())),
-            });
-            return Ok(None);
-        }
-        if config.stream == Stream::Mic {
-            if !self.ports.mic_available.load(Ordering::Acquire) {
-                return error(Code::RouteConflict);
-            }
-            let mut settings = self.ports.voice;
-            if !crate::server::available_suppression().contains(&settings.suppression) {
-                warning!("saved noise suppression is not installed; starting without it");
-                settings.suppression = litz_core::protocol::Suppression::None;
-            }
-            let level = self.voice_level;
-            self.mic_start = Some(MicStart {
-                request_id,
-                config,
-                worker: tokio::task::spawn_blocking(move || {
-                    Worker::warm(settings, std::collections::VecDeque::new(), level)
-                }),
-            });
-            return Ok(None);
-        }
-        let encoder = Encoder::try_new(config)?;
-        if self
-            .ports
-            .capture
-            .as_ref()
-            .is_none_or(|capture| capture.fault.load(Ordering::Acquire))
-            || !self.activate_capture().await
-        {
-            self.reopen(Some((request_id, config)));
-            return Ok(None);
-        }
-        self.begin_playback(config, encoder).map(Some)
-    }
-
-    /// The chosen output as the person knows it, for the log.
     fn describe(&self) -> String {
         let listed = |name: &str| {
             find_endpoint(&self.advertised.endpoints, name).map(|endpoint| endpoint.label.clone())
@@ -825,321 +360,15 @@ impl<'a> Streaming<'a> {
         }
     }
 
-    async fn activate_capture(&mut self) -> bool {
-        self.drain_capture();
-        if let Some(capture) = &self.ports.capture {
-            capture.fault.store(false, Ordering::Release);
-        }
-        capture_active(self.ports, true).await.is_ok()
-    }
-
-    /// Listening to an output that is gone starts silent and waits for it.
-    async fn start_playback(&mut self, config: Config) -> Result<Message> {
-        let encoder = Encoder::try_new(config)?;
-        if self.ports.capture.is_some() && !self.activate_capture().await {
-            return Ok(Message::Error {
-                code: Code::RouteConflict,
-            });
-        }
-        self.begin_playback(config, encoder)
-    }
-
-    fn begin_playback(&mut self, config: Config, encoder: Encoder) -> Result<Message> {
-        self.encoder = Some(encoder);
-        self.captured_frames = 0;
-        self.session.start(config).map_err(|_| "start")?;
-        if self.ports.media_controls {
-            self.media = Some(Media::start());
-        }
-        let output = self.describe();
-        if self.ports.capture.is_some() {
-            info!("listening to {output}");
-        } else {
-            warning!("listening to {output}, which is not connected; waiting for it");
-        }
-        Ok(self.status())
-    }
-
-    fn drop_capture(&mut self) {
-        self.ports.capture = None;
-        self.captured_frames = 0;
-    }
-
-    async fn stop(&mut self, stream: Stream) -> Result<Message> {
-        if stream == Stream::Mic && self.mic_start.is_some() {
-            return Ok(Message::Error { code: Code::Busy });
-        }
-        if self.session.running[stream.index()].is_some_and(|running| running.stream == stream) {
-            match stream {
-                Stream::Mic => info!("microphone off"),
-                Stream::Playback | Stream::Phone => info!("listening stopped"),
-            }
-        }
-        self.session.stop(stream);
-        match stream {
-            Stream::Mic => {
-                if let Some(level) = self.voice.as_ref().and_then(Worker::level) {
-                    self.voice_level = Some(level);
-                }
-                retire(self.voice.take());
-                self.receiver = None;
-                self.mic.clear();
-                self.ports.reset.store(true, Ordering::Release);
-            }
-            Stream::Playback => {
-                if self.ports.capture.is_some()
-                    && let Err(error) = capture_active(self.ports, false).await
-                {
-                    warning!("capture deactivation failed: {error}");
-                }
-                self.encoder = None;
-                self.mute_output = false;
-                self.media = None;
-                self.captured_frames = 0;
-                self.drain_capture();
-            }
-            Stream::Phone => self.stop_phone().await,
-        }
-        Ok(self.status())
-    }
-
-    /// Returns `None` when the reply is sent later, after the change commits.
-    fn apply_voice(
-        &mut self,
-        request_id: u32,
-        expected: u64,
-        settings: VoiceSettings,
-    ) -> Option<Message> {
-        let error = |code| Some(Message::Error { code });
-        if expected != self.session.revision {
-            return error(Code::RevisionConflict);
-        }
-        if self.voice_change.is_some() {
-            return error(Code::Busy);
-        }
-        if !crate::server::available_suppression().contains(&settings.suppression) {
-            return error(Code::Unsupported);
-        }
-        let current = self.voice.as_ref();
-        let reuse = current.is_some_and(|voice| voice.can_configure(settings));
-        let history = current.map(Worker::history).unwrap_or_default();
-        let level = current.and_then(Worker::level);
-        let task = tokio::task::spawn_blocking(move || {
-            if reuse {
-                Ok(None)
-            } else {
-                Worker::warm(settings, history, level).map(Some)
-            }
-        });
-        self.voice_change = Some(VoiceChange::Preparing {
-            request_id,
-            settings,
-            expected,
-            task,
-        });
-        None
-    }
-
-    /// Accepted as soon as listening starts, before the output's mute is
-    /// known: the hold applies once it is. Unmuting undoes only Litz's mute.
-    fn mute_output(&mut self, muted: bool) -> Message {
-        if self.encoder.is_none() {
-            return Message::Error {
-                code: Code::RouteConflict,
-            };
-        }
-        self.mute_output = muted;
-        self.status()
-    }
-
-    /// Returns `None` when the reply is sent later, after the route is open and saved.
-    fn apply_settings(
-        &mut self,
-        request_id: u32,
-        expected: u64,
-        route: Route,
-    ) -> Result<Option<Message>> {
-        let error = |code| Ok(Some(Message::Error { code }));
-        if expected != self.session.revision {
-            return error(Code::RevisionConflict);
-        }
-        if matches!(self.voice_change, Some(VoiceChange::Committing { .. })) {
-            return error(Code::Busy);
-        }
-        if self.session.running[1].is_some() {
-            return error(Code::RouteConflict);
-        }
-        let saved = crate::settings::Settings {
-            revision: self.next_revision()?,
-            label: label(&route, &self.advertised.endpoints),
-            route: Some(route.clone()),
-            ..self.ports.settings()
-        };
-        let open = open_capture(self.ports, route.clone());
-        self.route_work = Some(RouteWork::Apply {
-            request_id,
-            route,
-            task: Box::pin(async move {
-                let Some(next) = open.await? else {
-                    return Ok(None);
-                };
-                let persisted = tokio::task::spawn_blocking(move || {
-                    crate::settings::save(&saved).map_err(|e| e.to_string())
-                })
-                .await?;
-                Ok(Some((next, persisted)))
-            }),
-        });
-        Ok(None)
-    }
-
-    fn datagram(&mut self, datagram: &[u8]) -> Result<()> {
-        let arrival = self.origin.elapsed().as_secs_f64();
-        if let Some(phone) = &mut self.phone
-            && phone.receiver.push(datagram, arrival).is_ok()
-        {
-            return Ok(());
-        }
-        let Some(receiver) = &mut self.receiver else {
-            return Ok(());
-        };
-        let generation = receiver.generation();
-        let _ = receiver.push(datagram, arrival);
-        if receiver.generation() != generation {
-            self.mic.clear();
-            self.ports.reset.store(true, Ordering::Release);
-            if let Some(voice) = &mut self.voice {
-                voice.reset()?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn audio_ready(&mut self) -> Result<()> {
-        if self.receiver.is_some() && !self.ports.mic_available.load(Ordering::Acquire) {
-            return Err("Virtual microphone endpoint disconnected".into());
-        }
-        self.fill_demand().await?;
-        self.play_phone().await?;
-        self.send_capture().await
-    }
-
-    async fn play_phone(&mut self) -> Result<()> {
-        let Some(phone) = &mut self.phone else {
-            return Ok(());
-        };
-        if !phone.port.fault.load(Ordering::Acquire) {
-            return phone.fill(self.origin);
-        }
-        warning!("the phone's audio could not play on {}", self.describe());
-        self.stop_phone().await;
-        self.session.stop(Stream::Phone);
-        self.error(0, Code::RouteConflict).await
-    }
-
-    async fn stop_phone(&mut self) {
-        if self.phone.take().is_some()
-            && let Err(error) = play_phone(self.ports, None).await
-        {
-            warning!("could not stop playing the phone: {error}");
-        }
-    }
-
-    async fn fill_demand(&mut self) -> Result<()> {
-        while let Ok(demand) = self.ports.demand.pop() {
-            let Some(receiver) = &mut self.receiver else {
-                continue;
-            };
-            let stale = demand.at.elapsed() > Duration::from_millis(40);
-            if stale || demand.reset {
-                receiver.clear();
-                self.mic.clear();
-                if let Some(voice) = &mut self.voice {
-                    voice.reset()?;
-                }
-            }
-            if stale {
-                self.ports.reset.store(true, Ordering::Release);
-                continue;
-            }
-            let now = demand.at.saturating_duration_since(self.origin);
-            tokio::time::timeout(
-                Duration::from_millis(40),
-                fill_mic(
-                    &mut self.ports.mic,
-                    receiver,
-                    demand.frames,
-                    now.as_secs_f64(),
-                    &mut self.mic,
-                    self.voice.as_mut(),
-                ),
-            )
-            .await??;
-        }
-        Ok(())
-    }
-
-    async fn send_capture(&mut self) -> Result<()> {
-        let Some(capture) = &mut self.ports.capture else {
-            return Ok(());
-        };
-        if capture.fault.swap(false, Ordering::AcqRel) {
-            self.lose_capture();
-            return Ok(());
-        }
-        for popped in 0..crate::audio::CAPACITY {
-            let Ok(frame) = capture.samples.pop() else {
-                break;
-            };
-            if popped == 0 && frame.at.elapsed() > Duration::from_millis(40) {
-                while capture.samples.pop().is_ok() {}
-                self.captured_frames = 0;
-                break;
-            }
-            let Some(encoder) = &mut self.encoder else {
-                continue;
-            };
-            let at = self.captured_frames * 2;
-            self.captured[at..at + 2].copy_from_slice(&frame.samples);
-            self.captured_frames += 1;
-            if self.captured_frames < FRAME {
-                continue;
-            }
-            self.captured_frames = 0;
-            let limit = self.c.max_datagram_size().unwrap_or(0);
-            let size = encoder.encode(&self.captured, &mut self.packet, limit)?;
-            let sent = self.sender.send(self.c, &self.packet[..size]).await?;
-            encoder.adapt(sent)?;
-        }
-        Ok(())
-    }
-
-    fn lose_capture(&mut self) {
-        if self.encoder.is_some() {
-            warning!("lost {}; listening waits for it", self.describe());
-        }
-        self.drop_capture();
-        self.lost = true;
-        self.recover_capture();
-    }
-
-    /// A capture that failed while listening is tried once more after other
-    /// route work settles; if its output is gone, a later output change
-    /// brings it back.
-    fn recover_capture(&mut self) {
-        if self.lost && self.route_work.is_none() {
-            self.lost = false;
-            if self.encoder.is_some() && self.ports.capture.is_none() {
-                self.reopen(None);
-            }
-        }
+    fn next_revision(&self) -> Result<u64> {
+        Ok(self
+            .ports
+            .revision
+            .checked_add(1)
+            .ok_or("settings revision exhausted")?)
     }
 }
 
-/// Decoded microphone audio not yet written to the virtual microphone:
-/// `samples[offset..len]`.
-/// The phone's own audio on its way to the computer's output: decoded as
-/// the output's callback asks for it, so the receiver follows its clock.
 struct PhoneAudio {
     receiver: Receiver,
     port: PhonePort,
@@ -1267,8 +496,11 @@ async fn fill_mic(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::routes;
     use crate::server::{CaptureOperation, Demand};
+    use litz_core::protocol::Stream;
     use litz_core::session::Trust;
+    use litz_core::transport;
     use std::num::NonZeroU32;
     use std::sync::atomic::AtomicBool;
 
@@ -1289,7 +521,7 @@ mod tests {
             pipewire::init();
             let mainloop = pipewire::main_loop::MainLoopRc::new(None).unwrap();
             let _operations = operations.attach(mainloop.loop_(), move |(operation, _permit)| {
-                answer(operation)
+                answer(operation);
             });
             mainloop.run();
         });
@@ -1785,7 +1017,9 @@ mod tests {
                 ..
             }
         ));
-        let late = Instant::now() - Duration::from_millis(100);
+        let late = Instant::now()
+            .checked_sub(Duration::from_millis(100))
+            .expect("100 ms before now");
         for _ in 0..FRAME * 2 {
             let _ = captured.push(crate::audio::Captured::new([0.1, 0.1], late));
         }
