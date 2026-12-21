@@ -15,6 +15,7 @@
       buildInputs = [
         pkgs.pipewire
         pkgs.libpulseaudio
+        pkgs.aws-lc
       ];
       ndkVersion = "28.2.13676358";
       minimumApi = 23;
