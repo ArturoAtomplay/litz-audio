@@ -5,8 +5,8 @@ use litz_core::protocol::FRAME;
 const LEVEL_TARGET_DB: f32 = -16.0;
 const LEVEL_GAIN_MAX_DB: f32 = 30.0;
 const LEVEL_CUT_MAX_DB: f32 = 20.0;
-/// ACX's ceiling for the noise floor of a voice recording.
-const LEVEL_NOISE_MAX_DB: f32 = -60.0;
+/// WebRTC AGC2's ceiling for boosted background noise in a live call.
+const LEVEL_NOISE_MAX_DB: f32 = -50.0;
 /// Boost allowed while the room has not been heard yet.
 const LEVEL_GAIN_NOISY_DB: f32 = 12.0;
 // Per 10 ms frame: 20 dB/s up, 30 dB/s down.
