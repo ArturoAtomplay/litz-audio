@@ -82,8 +82,7 @@ impl Pipeline {
             detected = *samples;
         }
         let power = detected.iter().map(|x| x * x).sum::<f32>() / FRAME as f32;
-        let speech = if delayed_detector
-            || self.settings.auto_level
+        let speech = if self.settings.auto_level
             || self.settings.input_sensitivity != InputSensitivity::Off
         {
             denoiser_speech

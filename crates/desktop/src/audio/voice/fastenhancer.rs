@@ -26,6 +26,8 @@ fn model_path(algorithm: Suppression) -> Option<PathBuf> {
     super::suppression::model_file(&format!("{}.onnx", preset.name()))
 }
 
+// Presence check only. Expensive model hashing and runtime loading belong to
+// worker preparation; never initialize a model while publishing capabilities.
 pub(super) fn installed() -> impl Iterator<Item = Suppression> {
     let runtime = std::env::var_os("ORT_DYLIB_PATH")
         .map(PathBuf::from)

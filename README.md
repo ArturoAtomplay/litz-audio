@@ -127,6 +127,9 @@ absolute path. Run `packaging/fetch-fastenhancer-models.sh DIR` and set
 the optional DeepFilterNet model). The phone offers only the installed modes:
 Nano, Base and Small (the upstream Mini export, identical to Small v1.2.0).
 Model hashes are checked at initialization; missing model/runtime files hide the mode.
+If a present model or runtime fails to initialize, an existing microphone
+configuration continues in bypass and retries automatically; an explicit
+selection of an unusable model is rejected.
 No models or shared libraries are downloaded at runtime. Existing RNNoise and
 DeepFilterNet modes remain available. FastEnhancer is not enabled in standard
 release builds yet. It runs on the desktop only; the phone receives no model files.

@@ -125,7 +125,10 @@ Instala la biblioteca CPU ONNX Runtime 1.24+ y configura `ORT_DYLIB_PATH` con
 su ruta absoluta. Ejecuta `packaging/fetch-fastenhancer-models.sh DIR` y
 configura `LITZ_DATA_DIR=DIR` antes de iniciar el servicio. La aplicación ofrece
 Nano, Base y Small (el modelo Mini actual, idéntico a Small v1.2.0) si están
-instalados. No descarga modelos ni bibliotecas al ejecutarse; RNNoise y
+presentes. Verifica los hashes al inicializar: si falla un modelo guardado,
+el micrófono continúa sin efectos e intenta recuperarlos automáticamente.
+Una selección explícita que no se pueda inicializar se rechaza. No descarga
+modelos ni bibliotecas al ejecutarse; RNNoise y
 DeepFilterNet se mantienen. FastEnhancer es opcional, no incluido en las
 compilaciones estándar. Añade 1.024 muestras (21,33 ms); con el limitador
 son 26,33 ms y con la puerta de entrada habilitada son 46,33 ms, sin incluir
