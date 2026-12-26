@@ -135,6 +135,9 @@
     <string name="noise_suppression">Supresión de ruido</string>
     <string name="noise_suppression_off">Desactivada</string>
     <string name="noise_suppression_rnnoise_description">Ligera: elimina el ruido de fondo constante y apenas afecta tu voz</string>
+    <string name="noise_suppression_fastenhancer_nano_description">Menor coste de procesamiento</string>
+    <string name="noise_suppression_fastenhancer_base_description">Equilibrio entre detalle de voz y procesamiento</string>
+    <string name="noise_suppression_fastenhancer_small_description">Mayor detalle de voz, más procesamiento</string>
     <string name="noise_suppression_deep_filter_description">Fuerte: elimina más ruido, pero con mucho ruido puede cambiar cómo suenas</string>
     <string name="automatic_level">Nivel automático</string>
     <string name="automatic_level_description">Mantiene tu voz a un volumen constante</string>

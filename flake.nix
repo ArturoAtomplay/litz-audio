@@ -58,6 +58,7 @@
           cargoLock = {
             lockFile = ./Cargo.lock;
             outputHashes."deep_filter-0.5.7-pre" = "sha256-JxvK5/PX29o23Pq9cNpTSyuAB7j9HszzDGHC2fOw74Y=";
+            outputHashes."nnnoiseless-0.2.0" = "sha256-xxPoFS5wJrClCo5U8HEU075EnQEpv6uFrNTfL6k4Tik=";
           };
           cargoBuildFlags = [
             "-p"

@@ -1,5 +1,7 @@
 #[cfg(test)]
 mod audit;
+#[cfg(feature = "fastenhancer")]
+mod fastenhancer;
 mod filter;
 mod gate;
 mod level;
@@ -10,7 +12,7 @@ mod suppression;
 mod worker;
 
 pub use level::Level;
-pub use suppression::deep_filter_model;
+pub use suppression::{available_fastenhancer, deep_filter_model};
 pub use worker::Worker;
 
 const _: () = assert!(

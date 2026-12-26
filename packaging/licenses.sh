@@ -24,7 +24,7 @@ list() {
   tr -d '\r' < "$tmp" > "$out"
 }
 
-list desktop -m crates/desktop/Cargo.toml --target x86_64-unknown-linux-gnu \
+list desktop --all-features -m crates/desktop/Cargo.toml --target x86_64-unknown-linux-gnu \
   --target aarch64-unknown-linux-gnu --target x86_64-pc-windows-msvc
 list android -m crates/phone/Cargo.toml --target aarch64-linux-android \
   --target x86_64-linux-android

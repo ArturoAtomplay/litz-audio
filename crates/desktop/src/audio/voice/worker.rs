@@ -175,6 +175,48 @@ impl Worker {
             level: previous_level.map(|level| level.restart(settings.auto_level)),
         })
     }
+    /// A saved voice configuration may become unusable between sessions.
+    /// Keep the microphone available and preserve the requested configuration;
+    /// the existing bypass/recovery loop retries initialization with backoff.
+    /// Explicit ApplyVoice continues to use the strict warm path.
+    pub fn warm_for_start(settings: VoiceSettings, level: Option<Level>) -> Result<Self> {
+        Self::warm_or_bypass(settings, level, || {
+            Self::warm(settings, VecDeque::new(), level)
+        })
+    }
+
+    fn warm_or_bypass(
+        settings: VoiceSettings,
+        level: Option<Level>,
+        prepare: impl FnOnce() -> Result<Self>,
+    ) -> Result<Self> {
+        match prepare() {
+            Ok(worker) => Ok(worker),
+            Err(error) if settings.suppression != litz_core::protocol::Suppression::None => {
+                warning!(
+                    "saved noise suppression could not initialize ({error}); starting in bypass and retrying automatically"
+                );
+                let mut worker = Self {
+                    settings,
+                    history: VecDeque::new(),
+                    tx: None,
+                    thread: None,
+                    generation: 0,
+                    disabled: true,
+                    retry_at: Instant::now(),
+                    retry_attempt: 0,
+                    restarting: None,
+                    level,
+                    last_output: None,
+                    transition: false,
+                };
+                worker.back_off();
+                Ok(worker)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn reset(&mut self) -> Result<()> {
         self.history.clear();
         self.last_output = None;
@@ -460,6 +502,57 @@ mod tests {
         }
         panic!("effect did not recover");
     }
+    #[tokio::test]
+    async fn failed_saved_model_starts_with_truthful_bypass_and_preserves_settings() {
+        use litz_core::protocol::{Suppression, VoiceRuntime};
+        let settings = VoiceSettings {
+            suppression: Suppression::FastEnhancerNano,
+            auto_level: true,
+            eq_db: [1, 2, 3],
+            ..Default::default()
+        };
+        let mut worker =
+            Worker::warm_or_bypass(settings, None, || Err("invalid model".into())).unwrap();
+        assert_eq!(worker.runtime(), VoiceRuntime::Bypassed);
+        assert_eq!(worker.settings, settings);
+        assert!(!worker.can_configure(settings));
+        let mut frame = [0.25; FRAME];
+        worker.process(&mut frame).await.unwrap();
+        assert_eq!(frame, [0.25; FRAME]);
+        // An unrelated startup error when suppression is off must still be reported.
+        assert!(
+            Worker::warm_or_bypass(
+                VoiceSettings::default(),
+                None,
+                || Err("thread error".into())
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_model_startup_bypass_recovers_after_retry() {
+        use litz_core::protocol::{Suppression, VoiceRuntime};
+        let settings = VoiceSettings {
+            suppression: Suppression::Rnnoise,
+            ..Default::default()
+        };
+        let mut worker = Worker::warm_or_bypass(settings, None, || {
+            Err("temporary initialization failure".into())
+        })
+        .unwrap();
+        worker.retry_at = Instant::now();
+        for _ in 0..100 {
+            worker.process(&mut [0.1; FRAME]).await.unwrap();
+            if worker.runtime() == VoiceRuntime::Active {
+                assert_eq!(worker.settings, settings);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("voice worker did not recover");
+    }
+
     #[tokio::test]
     async fn unavailable_worker_bypasses_effect_without_stopping_audio() {
         let (tx, input) = mpsc::sync_channel(1);

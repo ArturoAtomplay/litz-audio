@@ -117,3 +117,23 @@ I work on Litz in my spare time. If it's useful to you, you can buy me a coffee 
 GPL-3.0-or-later, with an extra permission to link the Google Mobile Ads SDK in the Google Play version. See [LICENSE](LICENSE), [LICENSE-EXCEPTION](LICENSE-EXCEPTION) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
 Also: [privacy policy](PRIVACY.md), [reporting a vulnerability](SECURITY.md), [contributing](CONTRIBUTING.md).
+
+### Optional FastEnhancer noise suppression
+
+Build the desktop daemon with `cargo build --locked -p litzd --features fastenhancer`.
+Install a trusted CPU ONNX Runtime 1.24+ library and set `ORT_DYLIB_PATH` to its
+absolute path. Run `packaging/fetch-fastenhancer-models.sh DIR` and set
+`LITZ_DATA_DIR=DIR` before starting the daemon (the directory can also contain
+the optional DeepFilterNet model). The phone offers only the installed modes:
+Nano, Base and Small (the upstream Mini export, identical to Small v1.2.0).
+Model hashes are checked at initialization; missing model/runtime files hide the mode.
+If a present model or runtime fails to initialize, an existing microphone
+configuration continues in bypass and retries automatically; an explicit
+selection of an unusable model is rejected.
+No models or shared libraries are downloaded at runtime. Existing RNNoise and
+DeepFilterNet modes remain available. FastEnhancer is not enabled in standard
+release builds yet. It runs on the desktop only; the phone receives no model files.
+The adapter adds 1,024 samples (21.33 ms). With Litz’s 240-sample limiter,
+processing delay is 26.33 ms; enabling input sensitivity adds 20 ms of gate
+lookahead (46.33 ms total), excluding transport and audio device latency. Protocol v3 is required on both phone and desktop;
+older peers cannot decode the new suppression enum, so upgrade both together.

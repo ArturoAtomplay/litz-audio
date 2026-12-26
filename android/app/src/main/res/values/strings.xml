@@ -138,6 +138,9 @@
     <string name="noise_suppression">Noise suppression</string>
     <string name="noise_suppression_off">Off</string>
     <string name="noise_suppression_rnnoise_description">Light: removes steady background noise with little effect on your voice</string>
+    <string name="noise_suppression_fastenhancer_nano_description">Lowest compute cost</string>
+    <string name="noise_suppression_fastenhancer_base_description">Balanced speech detail and compute</string>
+    <string name="noise_suppression_fastenhancer_small_description">Higher speech detail, more compute</string>
     <string name="noise_suppression_deep_filter_description">Strong: removes more noise, but heavy noise may change how you sound</string>
     <string name="automatic_level">Automatic level</string>
     <string name="automatic_level_description">Keeps your voice at a steady volume</string>

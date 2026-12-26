@@ -1,6 +1,15 @@
 Third-party notices
 ===================
 
+FastEnhancer Students (optional desktop feature)
+------------------------------------------------
+Rust backend: https://github.com/RemakeLive/nnnoiseless
+Copyright 2026 nglmercer / RemakeLive; BSD-3-Clause; see upstream COPYING and NOTICE.
+Model weights are supplied separately, MIT, from
+https://github.com/nglmercer/fastenhancer-students (FastEnhancer MIT notice).
+ONNX Runtime is supplied by the user, MIT:
+https://github.com/microsoft/onnxruntime
+
 NNNOISELESS / RNNoise
 --------------------
 Source: https://github.com/jneem/nnnoiseless
