@@ -32,6 +32,17 @@ jobs:
       - name: DeepFilterNet model
         shell: bash
         run: packaging/fetch-model.sh target/model
+      - name: FastEnhancer models and CPU runtime
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          packaging/fetch-fastenhancer-models.sh target/model
+          python3 -m venv target/ort-venv
+          target/ort-venv/bin/pip install onnxruntime==1.32.0
+          runtime=$(find "$PWD/target/ort-venv" -name libonnxruntime.so.1.32.0 -print -quit)
+          test -f "$runtime"
+          echo "ORT_DYLIB_PATH=$runtime" >> "$GITHUB_ENV"
+          echo "LITZ_TEST_FASTENHANCER=1" >> "$GITHUB_ENV"
       - run: cargo clippy --locked -p litz-core -p litzd --all-targets --all-features -- -D warnings
       - run: cargo test --locked -p litz-core -p litzd --all-features
       - name: Windows installer

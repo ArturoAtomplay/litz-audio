@@ -117,3 +117,17 @@ Hago Litz en mi tiempo libre. Si te sirve, puedes invitarme un café en [Ko-fi](
 GPL-3.0-or-later, con un permiso adicional para enlazar el SDK de Google Mobile Ads en la versión de Google Play. Ver [LICENSE](LICENSE), [LICENSE-EXCEPTION](LICENSE-EXCEPTION) y [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
 También: [política de privacidad](PRIVACY.md), [reportar una vulnerabilidad](SECURITY.md), [cómo contribuir](CONTRIBUTING.md) (en inglés).
+
+### Supresión de ruido FastEnhancer opcional
+
+Compila el servicio con `cargo build --locked -p litzd --features fastenhancer`.
+Instala la biblioteca CPU ONNX Runtime 1.24+ y configura `ORT_DYLIB_PATH` con
+su ruta absoluta. Ejecuta `packaging/fetch-fastenhancer-models.sh DIR` y
+configura `LITZ_DATA_DIR=DIR` antes de iniciar el servicio. La aplicación ofrece
+Nano, Base y Small (el modelo Mini actual, idéntico a Small v1.2.0) si están
+instalados. No descarga modelos ni bibliotecas al ejecutarse; RNNoise y
+DeepFilterNet se mantienen. FastEnhancer es opcional, no incluido en las
+compilaciones estándar. Añade 1.024 muestras (21,33 ms); con el limitador
+son 26,33 ms y con la puerta de entrada habilitada son 46,33 ms, sin incluir
+la latencia del transporte ni del dispositivo.
+Actualiza ambos dispositivos juntos: se usa el protocolo v3.

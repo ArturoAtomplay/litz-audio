@@ -101,7 +101,10 @@ fn speech_quality_matrix() {
             Suppression::None,
             Suppression::Rnnoise,
             Suppression::DeepFilterNet,
-        ] {
+        ]
+        .into_iter()
+        .chain(suppression::available_fastenhancer())
+        {
             for level in [false, true] {
                 let settings = VoiceSettings {
                     suppression: algorithm,
@@ -113,6 +116,9 @@ fn speech_quality_matrix() {
                     Suppression::None => 0,
                     Suppression::Rnnoise => FRAME,
                     Suppression::DeepFilterNet => 3 * FRAME,
+                    Suppression::FastEnhancerNano
+                    | Suppression::FastEnhancerBase
+                    | Suppression::FastEnhancerSmall => suppression::FASTENHANCER_LATENCY,
                 } + if settings.enabled() { LOOKAHEAD } else { 0 };
                 let label = format!("{scenario}-{algorithm:?}-level{level}");
                 wav(&directory.join(format!("{label}.wav")), &output);

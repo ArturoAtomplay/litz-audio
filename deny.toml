@@ -36,4 +36,4 @@ multiple-versions = "allow"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/Rikorose/DeepFilterNet"]
+allow-git = ["https://github.com/Rikorose/DeepFilterNet", "https://github.com/RemakeLive/nnnoiseless"]
