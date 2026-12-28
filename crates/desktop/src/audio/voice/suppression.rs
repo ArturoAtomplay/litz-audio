@@ -222,5 +222,7 @@ mod tests {
             output_energy > input_energy * 0.001,
             "DeepFilterNet exceeded its live attenuation limit"
         );
+        processor.reset(Suppression::None).unwrap();
+        assert!(matches!(processor, Processor::None));
     }
 }

@@ -111,7 +111,7 @@ impl Streaming<'_> {
         if expected != self.session.revision {
             return error(Code::RevisionConflict);
         }
-        if self.voice_state.voice_change.is_some() {
+        if self.voice_state.voice_change.is_some() || self.mic.mic_start.is_some() {
             return error(Code::Busy);
         }
         if !crate::server::available_suppression().contains(&settings.suppression) {
