@@ -61,6 +61,10 @@ Weights (NOT distributed with Litz; not for release builds):
   checkpoint's redistribution rights. No MIT claim is made for the weights.
 - The separately supplied ONNX Runtime CPU library is MIT:
   https://github.com/microsoft/onnxruntime
+- The `ort` Rust crate (2.0.0-rc.12) that loads that library
+  dynamically is MIT or Apache-2.0. It is built only with the
+  experimental `fastenhancer` feature, so it is absent from
+  licenses/desktop.txt, which lists release dependencies.
 
 NNNOISELESS / RNNoise
 --------------------
