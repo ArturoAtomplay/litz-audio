@@ -116,9 +116,7 @@ fn speech_quality_matrix() {
                     Suppression::None => 0,
                     Suppression::Rnnoise => FRAME,
                     Suppression::DeepFilterNet => 3 * FRAME,
-                    Suppression::FastEnhancerNano
-                    | Suppression::FastEnhancerBase
-                    | Suppression::FastEnhancerSmall => suppression::FASTENHANCER_LATENCY,
+                    Suppression::FastEnhancerBase => suppression::FASTENHANCER_LATENCY,
                 } + if settings.enabled() { LOOKAHEAD } else { 0 };
                 let label = format!("{scenario}-{algorithm:?}-level{level}");
                 wav(&directory.join(format!("{label}.wav")), &output);
@@ -374,7 +372,7 @@ fn eq_on_real_speech_matches_the_designed_curve_without_distortion() {
 fn fastenhancer_pipeline_with_level_and_gate_accepts_speech_and_resets() {
     let algorithms = suppression::available_fastenhancer();
     if std::env::var_os("LITZ_TEST_FASTENHANCER").is_some() {
-        assert_eq!(algorithms.len(), 3);
+        assert_eq!(algorithms.len(), 1);
     }
     let speech = speech();
     for suppression in algorithms {

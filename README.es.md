@@ -118,19 +118,15 @@ GPL-3.0-or-later, con un permiso adicional para enlazar el SDK de Google Mobile 
 
 También: [política de privacidad](PRIVACY.md), [reportar una vulnerabilidad](SECURITY.md), [cómo contribuir](CONTRIBUTING.md) (en inglés).
 
-### Supresión de ruido FastEnhancer opcional
+### FastEnhancer Base experimental
 
-Compila el servicio con `cargo build --locked -p litzd --features fastenhancer`.
-Instala la biblioteca CPU ONNX Runtime 1.24+ y configura `ORT_DYLIB_PATH` con
-su ruta absoluta. Ejecuta `packaging/fetch-fastenhancer-models.sh DIR` y
-configura `LITZ_DATA_DIR=DIR` antes de iniciar el servicio. La aplicación ofrece
-Nano, Base y Small (el modelo Mini actual, idéntico a Small v1.2.0) si están
-presentes. Verifica los hashes al inicializar: si falla un modelo guardado,
-el micrófono continúa sin efectos e intenta recuperarlos automáticamente.
-Una selección explícita que no se pueda inicializar se rechaza. No descarga
-modelos ni bibliotecas al ejecutarse; RNNoise y
-DeepFilterNet se mantienen. FastEnhancer es opcional, no incluido en las
-compilaciones estándar. Añade 1.024 muestras (21,33 ms); con el limitador
-son 26,33 ms y con la puerta de entrada habilitada son 46,33 ms, sin incluir
-la latencia del transporte ni del dispositivo.
-Actualiza ambos dispositivos juntos: se usa el protocolo v3.
+Esta opción de escritorio está desactivada por defecto y no es para versiones
+de lanzamiento. Para probarla localmente, compila con
+`cargo build --locked -p litzd --features fastenhancer`. Instala ONNX Runtime
+CPU 1.24+, configura su ruta absoluta en `ORT_DYLIB_PATH`, ejecuta
+`packaging/fetch-fastenhancer-models.sh DIR` y configura `LITZ_DATA_DIR=DIR`.
+Los pesos experimentales proceden de checkpoints públicos de FastEnhancer;
+su licencia de redistribución no está aclarada. No se incluyen pesos ni se
+descargan al ejecutar el servicio. Consulta [los avisos de terceros](THIRD_PARTY_NOTICES).
+Se conserva el protocolo v2; usa versiones experimentales correspondientes
+en el móvil y el escritorio. RNNoise y DeepFilterNet siguen disponibles.

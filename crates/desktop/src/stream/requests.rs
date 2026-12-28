@@ -70,9 +70,7 @@ impl Streaming<'_> {
         config: Config,
     ) -> Result<Option<Message>> {
         let error = |code| Ok(Some(Message::Error { code }));
-        if config.stream == Stream::Mic
-            && (self.mic.mic_start.is_some() || self.voice_state.voice_change.is_some())
-        {
+        if config.stream == Stream::Mic && self.mic.mic_start.is_some() {
             return error(Code::Busy);
         }
         if let Err(code) = self.session.validate_start(config) {
@@ -95,13 +93,17 @@ impl Streaming<'_> {
             if !self.ports.mic_available.load(Ordering::Acquire) {
                 return error(Code::RouteConflict);
             }
-            let settings = self.ports.voice;
+            let mut settings = self.ports.voice;
+            if !crate::server::available_suppression().contains(&settings.suppression) {
+                warning!("saved noise suppression is not installed; starting without it");
+                settings.suppression = litz_core::protocol::Suppression::None;
+            }
             let level = self.voice_state.voice_level;
             self.mic.mic_start = Some(MicStart {
                 request_id,
                 config,
                 worker: tokio::task::spawn_blocking(move || {
-                    Worker::warm_for_start(settings, level)
+                    Worker::warm(settings, std::collections::VecDeque::new(), level)
                 }),
             });
             return Ok(None);

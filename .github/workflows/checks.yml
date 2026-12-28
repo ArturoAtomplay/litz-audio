@@ -32,11 +32,14 @@ jobs:
       - name: DeepFilterNet model
         shell: bash
         run: packaging/fetch-model.sh target/model
-      - name: FastEnhancer models and CPU runtime
+      - name: FastEnhancer Base and CPU runtime (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          packaging/fetch-fastenhancer-models.sh target/model
+          models=$(mktemp -d "$RUNNER_TEMP/litz-models.XXXXXX")
+          cp target/model/DeepFilterNet3_onnx.tar.gz "$models/"
+          packaging/fetch-fastenhancer-models.sh "$models"
+          echo "LITZ_DATA_DIR=$models" >> "$GITHUB_ENV"
           venv=$(mktemp -d "$RUNNER_TEMP/litz-ort-venv.XXXXXX")
           python3.12 -m venv "$venv"
           "$venv/bin/pip" install --require-hashes --only-binary=:all: -r packaging/onnxruntime-ci-requirements.txt
@@ -44,8 +47,30 @@ jobs:
           test -f "$runtime"
           echo "ORT_DYLIB_PATH=$runtime" >> "$GITHUB_ENV"
           echo "LITZ_TEST_FASTENHANCER=1" >> "$GITHUB_ENV"
+      - name: FastEnhancer Base and CPU runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $models = Join-Path $env:RUNNER_TEMP litz-models
+          New-Item -ItemType Directory -Path $models -Force | Out-Null
+          Copy-Item target/model/DeepFilterNet3_onnx.tar.gz $models
+          $env:LITZ_FASTENHANCER_CI_MODELS = $models
+          bash -c 'packaging/fetch-fastenhancer-models.sh "$(cygpath -u "$LITZ_FASTENHANCER_CI_MODELS")"'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "LITZ_DATA_DIR=$models" >> $env:GITHUB_ENV
+          $venv = Join-Path $env:RUNNER_TEMP litz-ort-venv
+          py -3.12 -m venv $venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $python = Join-Path $venv Scripts/python.exe
+          & $python -m pip install --require-hashes --only-binary=:all: -r packaging/onnxruntime-ci-requirements.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runtime = Get-ChildItem $venv -Filter onnxruntime.dll -Recurse | Select-Object -First 1
+          if (-not $runtime) { throw "ONNX Runtime DLL not found" }
+          "ORT_DYLIB_PATH=$($runtime.FullName)" >> $env:GITHUB_ENV
+          "LITZ_TEST_FASTENHANCER=1" >> $env:GITHUB_ENV
       - run: cargo clippy --locked -p litz-core -p litzd --all-targets --all-features -- -D warnings
       - run: cargo test --locked -p litz-core -p litzd --all-features
+      - run: cargo build --locked -p litzd
       - name: Windows installer
         if: runner.os == 'Windows'
         shell: pwsh

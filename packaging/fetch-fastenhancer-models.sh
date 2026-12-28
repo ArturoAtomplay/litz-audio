@@ -15,6 +15,4 @@ fetch() {
     fi
     echo "$hash  $file" | sha256sum -c -
 }
-fetch nano e1cbd1ee493dd5ee3a2168925b197769d8a287cc5bfd403a1961bf92769af81e
 fetch base 1875884b9643d5e41024cd108cf180a6223e7a499d3252f03fd9afa9d8ea703d
-fetch mini 02986810bd4ecfa0b1faf3d69cf874739068ab8579f6e8ebf0671cd102f0bf86

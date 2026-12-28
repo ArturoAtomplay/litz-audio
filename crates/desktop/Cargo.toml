@@ -8,7 +8,7 @@ publish = false
 
 [features]
 test-tone = []
-fastenhancer = ["dep:fastenhancer-backend"]
+fastenhancer = ["dep:ort", "dep:sha2"]
 
 [dependencies]
 litz-core = { path = "../core" }
@@ -21,7 +21,8 @@ rcgen.workspace = true
 getrandom.workspace = true
 rtrb.workspace = true
 nnnoiseless = { version = "=0.5.2", default-features = false }
-fastenhancer-backend = { package = "nnnoiseless", git = "https://github.com/RemakeLive/nnnoiseless", rev = "20d949d6ea34a265ed72dc2f0b03970623849e4b", default-features = false, features = ["fastenhancer"], optional = true }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic"], optional = true }
+sha2 = { workspace = true, optional = true }
 # Nothing imports tract directly. deep_filter breaks with any tract after
 # 0.21.4, including 0.21.x patch releases.
 tract-core = "=0.21.4"

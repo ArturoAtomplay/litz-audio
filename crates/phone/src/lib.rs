@@ -81,9 +81,7 @@ enum Suppression {
     None,
     Rnnoise,
     DeepFilterNet,
-    FastEnhancerNano,
     FastEnhancerBase,
-    FastEnhancerSmall,
 }
 
 #[uniffi::remote(Enum)]

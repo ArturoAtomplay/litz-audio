@@ -118,22 +118,19 @@ GPL-3.0-or-later, with an extra permission to link the Google Mobile Ads SDK in 
 
 Also: [privacy policy](PRIVACY.md), [reporting a vulnerability](SECURITY.md), [contributing](CONTRIBUTING.md).
 
-### Optional FastEnhancer noise suppression
+### Experimental FastEnhancer Base
 
-Build the desktop daemon with `cargo build --locked -p litzd --features fastenhancer`.
-Install a trusted CPU ONNX Runtime 1.24+ library and set `ORT_DYLIB_PATH` to its
-absolute path. Run `packaging/fetch-fastenhancer-models.sh DIR` and set
-`LITZ_DATA_DIR=DIR` before starting the daemon (the directory can also contain
-the optional DeepFilterNet model). The phone offers only the installed modes:
-Nano, Base and Small (the upstream Mini export, identical to Small v1.2.0).
-Model hashes are checked at initialization; missing model/runtime files hide the mode.
-If a present model or runtime fails to initialize, an existing microphone
-configuration continues in bypass and retries automatically; an explicit
-selection of an unusable model is rejected.
-No models or shared libraries are downloaded at runtime. Existing RNNoise and
-DeepFilterNet modes remain available. FastEnhancer is not enabled in standard
-release builds yet. It runs on the desktop only; the phone receives no model files.
-The adapter adds 1,024 samples (21.33 ms). With Litz’s 240-sample limiter,
-processing delay is 26.33 ms; enabling input sensitivity adds 20 ms of gate
-lookahead (46.33 ms total), excluding transport and audio device latency. Protocol v3 is required on both phone and desktop;
-older peers cannot decode the new suppression enum, so upgrade both together.
+This desktop-only experiment is disabled by default and not for release builds.
+Build locally using `cargo build --locked -p litzd --features fastenhancer`.
+Install a trusted CPU ONNX Runtime 1.24+ library, set `ORT_DYLIB_PATH` to its
+absolute path, run `packaging/fetch-fastenhancer-models.sh DIR` for local
+evaluation, and set `LITZ_DATA_DIR=DIR`. The app offers Base only when both
+files are present. The model hash is checked when initializing the backend.
+The daemon does not download anything, and no weights are included in Litz.
+
+The experimental weights are derived from public FastEnhancer checkpoints;
+their redistribution license is **not cleared**. See [third-party notices](THIRD_PARTY_NOTICES)
+for provenance. Protocol v2 is unchanged, but older phone builds do not
+understand the experimental option. Use matching experimental builds.
+RNNoise and DeepFilterNet remain available. The adapter adds 1,024 samples
+(21.33 ms), excluding the existing limiter, gate and transport delays.
