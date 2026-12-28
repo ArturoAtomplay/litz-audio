@@ -147,7 +147,9 @@ impl Processor {
             processor.reset();
             return Ok(());
         }
-        if let Self::DeepFilterNet { active, pristine } = self {
+        if let Self::DeepFilterNet { active, pristine } = self
+            && algorithm == Suppression::DeepFilterNet
+        {
             *active = pristine.clone();
         } else {
             *self = Self::try_new(algorithm)?;
