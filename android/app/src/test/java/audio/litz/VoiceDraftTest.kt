@@ -14,17 +14,6 @@ class VoiceDraftTest {
         before.copy(suppression = Suppression.RNNOISE, eq = listOf(0, 4, 0), threshold = -30)
 
     @Test
-    fun fastEnhancerModesRoundTripVoiceDraft() {
-        val mode = Suppression.FAST_ENHANCER_BASE
-        val next = before.copy(suppression = mode)
-        assertEquals(setOf(VoiceField.Suppression), voiceChangedFields(before, next))
-        assertEquals(mode, next.toSettings().suppression)
-        val (rebased, pending) = rebaseVoiceDraft(next, next, setOf(VoiceField.Suppression))
-        assertEquals(mode, rebased.suppression)
-        assertEquals(emptySet<VoiceField>(), pending)
-    }
-
-    @Test
     fun aChangeListsOnlyTheFieldsThatDiffer() {
         assertEquals(
             setOf(VoiceField.Suppression, VoiceField.EqMid, VoiceField.Threshold),

@@ -143,7 +143,13 @@ fn speech_quality_matrix() {
 #[test]
 fn every_voice_combination_accepts_real_speech_and_resets_cleanly() {
     let speech = speech();
-    for algorithm in [Suppression::None, Suppression::Rnnoise] {
+    if std::env::var_os("LITZ_TEST_FASTENHANCER").is_some() {
+        assert_eq!(suppression::available_fastenhancer().len(), 1);
+    }
+    for algorithm in [Suppression::None, Suppression::Rnnoise]
+        .into_iter()
+        .chain(suppression::available_fastenhancer())
+    {
         for level in [false, true] {
             let settings = VoiceSettings {
                 suppression: algorithm,
@@ -362,43 +368,6 @@ fn eq_on_real_speech_matches_the_designed_curve_without_distortion() {
                 );
             } else {
                 assert!(error.abs() < 0.3, "{eq_db:?} at {hz} Hz: {error:.2} dB off");
-            }
-        }
-    }
-}
-
-#[cfg(feature = "fastenhancer")]
-#[test]
-fn fastenhancer_pipeline_with_level_and_gate_accepts_speech_and_resets() {
-    let algorithms = suppression::available_fastenhancer();
-    if std::env::var_os("LITZ_TEST_FASTENHANCER").is_some() {
-        assert_eq!(algorithms.len(), 1);
-    }
-    let speech = speech();
-    for suppression in algorithms {
-        for auto_level in [false, true] {
-            for input_sensitivity in [InputSensitivity::Off, InputSensitivity::Automatic] {
-                let settings = VoiceSettings {
-                    suppression,
-                    auto_level,
-                    input_sensitivity,
-                    ..Default::default()
-                };
-                let mut pipeline = Pipeline::try_new(settings).unwrap();
-                let mut heard = false;
-                for block in speech.as_chunks::<FRAME>().0 {
-                    let mut frame = *block;
-                    pipeline.process(&mut frame).unwrap();
-                    assert!(frame.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
-                    heard |= frame.iter().any(|x| x.abs() > 1e-4);
-                }
-                assert!(heard, "no audible speech: {settings:?}");
-                pipeline.reset(settings).unwrap();
-                for _ in 0..4 {
-                    let mut silent = [0.0; FRAME];
-                    pipeline.process(&mut silent).unwrap();
-                    assert!(silent.iter().all(|x| x.abs() < 1e-6), "{settings:?}");
-                }
             }
         }
     }
