@@ -70,7 +70,9 @@ impl Streaming<'_> {
         config: Config,
     ) -> Result<Option<Message>> {
         let error = |code| Ok(Some(Message::Error { code }));
-        if config.stream == Stream::Mic && self.mic.mic_start.is_some() {
+        if config.stream == Stream::Mic
+            && (self.mic.mic_start.is_some() || self.voice_state.voice_change.is_some())
+        {
             return error(Code::Busy);
         }
         if let Err(code) = self.session.validate_start(config) {
