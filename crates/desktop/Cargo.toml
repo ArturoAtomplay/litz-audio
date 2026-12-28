@@ -8,6 +8,7 @@ publish = false
 
 [features]
 test-tone = []
+fastenhancer = ["dep:ort", "dep:sha2"]
 
 [dependencies]
 litz-core = { path = "../core" }
@@ -20,6 +21,8 @@ rcgen.workspace = true
 getrandom.workspace = true
 rtrb.workspace = true
 nnnoiseless = { version = "=0.5.2", default-features = false }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic"], optional = true }
+sha2 = { workspace = true, optional = true }
 # Pinned so deep_filter and this crate share a single tract and ndarray
 # version; the two must move together across tract minor releases.
 tract-core = "=0.23.12"

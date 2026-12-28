@@ -101,7 +101,10 @@ fn speech_quality_matrix() {
             Suppression::None,
             Suppression::Rnnoise,
             Suppression::DeepFilterNet,
-        ] {
+        ]
+        .into_iter()
+        .chain(suppression::available_fastenhancer())
+        {
             for level in [false, true] {
                 let settings = VoiceSettings {
                     suppression: algorithm,
@@ -113,6 +116,7 @@ fn speech_quality_matrix() {
                     Suppression::None => 0,
                     Suppression::Rnnoise => FRAME,
                     Suppression::DeepFilterNet => 3 * FRAME,
+                    Suppression::FastEnhancerBase => suppression::FASTENHANCER_LATENCY,
                 } + if settings.enabled() { LOOKAHEAD } else { 0 };
                 let label = format!("{scenario}-{algorithm:?}-level{level}");
                 wav(&directory.join(format!("{label}.wav")), &output);
@@ -139,7 +143,13 @@ fn speech_quality_matrix() {
 #[test]
 fn every_voice_combination_accepts_real_speech_and_resets_cleanly() {
     let speech = speech();
-    for algorithm in [Suppression::None, Suppression::Rnnoise] {
+    if std::env::var_os("LITZ_TEST_FASTENHANCER").is_some() {
+        assert_eq!(suppression::available_fastenhancer().len(), 1);
+    }
+    for algorithm in [Suppression::None, Suppression::Rnnoise]
+        .into_iter()
+        .chain(suppression::available_fastenhancer())
+    {
         for level in [false, true] {
             let settings = VoiceSettings {
                 suppression: algorithm,

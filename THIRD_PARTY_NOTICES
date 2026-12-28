@@ -1,6 +1,71 @@
 Third-party notices
 ===================
 
+FastEnhancer Base (experimental desktop feature)
+--------------------------------------------------
+The small inference backend is adapted from RemakeLive/nnnoiseless,
+src/fastenhancer.rs, commit 20d949d6ea34a265ed72dc2f0b03970623849e4b.
+Copyright 2026 nglmercer (RemakeLive); BSD-3-Clause. The upstream
+copyright notices, conditions and disclaimer are retained verbatim below
+(and also in licenses/fastenhancer-backend.txt). Local changes restrict the backend to
+Base and integrate it into Litz's streaming audio pipeline.
+
+Copyright (c) 2020, Joe Neeman
+Copyright (c) 2017, Mozilla
+Copyright (c) 2007-2017, Jean-Marc Valin
+Copyright (c) 2005-2017, Xiph.Org Foundation
+Copyright (c) 2003-2004, Mark Borgerding
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of the Xiph.Org Foundation nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE FOUNDATION
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Weights (NOT distributed with Litz; not for release builds):
+- Experimental Base student ONNX, SHA-256
+  1875884b9643d5e41024cd108cf180a6223e7a499d3252f03fd9afa9d8ea703d,
+  from RemakeLive/nnnoiseless-apps at cdbef813926596e422b1e3854feed01396ab6dd7.
+- Derived from the public FastEnhancer Base checkpoint. The training
+  lineage records distillation from Inworld Voice Isolator and blending
+  with the original checkpoint:
+  https://github.com/RemakeLive/nnnoiseless-training/blob/main/docs/model-lineage.md
+- Upstream FastEnhancer code: MIT, Copyright (c) 2025 AHN Sung Hwan.
+  The upstream project distinguishes its code license from pretrained
+  checkpoints trained in part on non-commercial datasets:
+  https://github.com/aask1357/fastenhancer#license
+- Inworld Voice Isolator declares Apache-2.0 for its project:
+  https://github.com/inworld-ai/voice-isolator#license
+  Neither the code licenses nor the teacher license clear the student
+  checkpoint's redistribution rights. No MIT claim is made for the weights.
+- The separately supplied ONNX Runtime CPU library is MIT:
+  https://github.com/microsoft/onnxruntime
+- The `ort` Rust crate (2.0.0-rc.12) that loads that library
+  dynamically is MIT or Apache-2.0. It is built only with the
+  experimental `fastenhancer` feature, so it is absent from
+  licenses/desktop.txt, which lists release dependencies.
+
 NNNOISELESS / RNNoise
 --------------------
 Source: https://github.com/jneem/nnnoiseless
