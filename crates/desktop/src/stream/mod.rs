@@ -652,6 +652,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mic_start_and_voice_apply_cannot_install_workers_out_of_order() -> Result<()> {
+        let mut ports = ports(answering_audio_thread())?;
+        let (cert, key) = id();
+        let (client_cert, client_key) = id();
+        let hub = Hub::new(
+            Arc::new(std::sync::Mutex::new(crate::identity::Identity {
+                registry_version: 1,
+                certificate: cert.clone(),
+                private_key: key.clone(),
+                trust: Trust::default(),
+                bind: "127.0.0.1:0".parse()?,
+            })),
+            "never-written".into(),
+        );
+        let server = transport::server_endpoint(
+            transport::server(cert.clone(), key)?,
+            "127.0.0.1:0".parse()?,
+        )?;
+        let mut client = transport::client_endpoint("127.0.0.1:0".parse()?)?;
+        client.set_default_client_config(transport::client(cert, client_cert, client_key)?);
+        let connecting = client.connect(server.local_addr()?, "litz.local")?;
+        let incoming = server.accept().await.ok_or("no phone")?;
+        let (connection, peer) = tokio::try_join!(async { incoming.await }, connecting)?;
+        let mut peer_control = Control::new(peer.open_bi().await?);
+        // QUIC exposes the bidirectional stream to the other end after its first write.
+        peer_control
+            .write(&Record::new(99, Message::GetState {}))
+            .await?;
+        let mut control = Control::new(connection.accept_bi().await?);
+        let advertised = routes(&ports, Vec::new());
+        let mut stream = Streaming::new(&connection, &mut control, &mut ports, &hub, advertised);
+        let config = Config {
+            stream: Stream::Mic,
+            epoch: NonZeroU32::MIN,
+        };
+
+        stream.mic.mic_start = Some(MicStart {
+            request_id: 1,
+            config,
+            worker: tokio::spawn(std::future::pending()),
+        });
+        assert!(matches!(
+            stream.apply_voice(2, 0, VoiceSettings::default()),
+            Some(Message::Error { code: Code::Busy })
+        ));
+        stream.mic.mic_start.take().unwrap().worker.abort();
+
+        stream.voice_state.voice_change = Some(VoiceChange::Preparing {
+            request_id: 3,
+            settings: VoiceSettings::default(),
+            expected: 0,
+            task: tokio::spawn(std::future::pending()),
+        });
+        assert!(matches!(
+            stream.start(4, config).await?,
+            Some(Message::Error { code: Code::Busy })
+        ));
+        if let Some(VoiceChange::Preparing { task, .. }) = stream.voice_state.voice_change.take() {
+            task.abort();
+        }
+        assert!(stream.mic.mic_start.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn every_voice_state_change_reaches_the_phone_as_it_happens() -> Result<()> {
         let (_client, mut control) = phone(ports(answering_audio_thread())?).await?;
         let runtime = async |control: &mut Control| -> Result<Option<VoiceRuntime>> {
