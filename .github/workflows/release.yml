@@ -62,6 +62,22 @@ jobs:
         run: packaging/fetch-model.sh target/model
       - run: rustup install
       - run: cargo build --locked --profile dist -p litzd
+      - name: Signed driver package
+        shell: pwsh
+        run: |
+          foreach ($file in 'litzaudio.inf', 'litzaudio.sys', 'litzaudio.cat') {
+            if (-not (Test-Path "packaging/windows/driver/$file" -PathType Leaf)) {
+              throw "Microsoft-signed driver package is missing at packaging/windows/driver/$file; stage the signed package there before releasing"
+            }
+            if ((Get-Item "packaging/windows/driver/$file").Length -eq 0) {
+              throw "Microsoft-signed driver package file is empty: packaging/windows/driver/$file"
+            }
+          }
+          foreach ($file in 'litzaudio.sys', 'litzaudio.cat') {
+            if ((Get-AuthenticodeSignature "packaging/windows/driver/$file").Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+              throw "Driver package file is not validly signed: packaging/windows/driver/$file"
+            }
+          }
       - name: Installer
         shell: pwsh
         run: |

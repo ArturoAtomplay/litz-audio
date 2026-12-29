@@ -1,13 +1,5 @@
 name: Site
 on:
-  push:
-    branches: [main]
-    paths:
-      - site/**
-      - fastlane/metadata/android/en-US/images/**
-      - fastlane/metadata/android/es-ES/images/**
-      - packaging/site.sh
-      - .github/workflows/site.yml
   workflow_run:
     workflows: [Release]
     types: [completed]
@@ -18,7 +10,7 @@ permissions:
   contents: read
 jobs:
   deploy:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && !contains(github.event.workflow_run.head_branch, '-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -32,6 +24,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - run: packaging/site.sh _site
         env:
           GH_TOKEN: ${{ github.token }}
