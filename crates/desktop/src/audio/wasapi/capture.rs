@@ -10,10 +10,19 @@ use crate::audio::{CAPACITY, Captured};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Matches the adapter Litz's driver installs, not an endpoint name people can
+/// rename in Sound settings. Its only output feeds Litz Microphone, so it is
+/// never a listening source.
+pub fn is_litz(device: &Device) -> bool {
+    device
+        .get_interface_friendlyname()
+        .is_ok_and(|name| name == "Litz Audio")
+}
 pub fn outputs() -> Result<Vec<Endpoint>> {
     let devices = DeviceEnumerator::new()?.get_device_collection(Direction::Render)?;
     Ok((0..devices.get_nbr_devices()?)
         .filter_map(|i| devices.get_device_at_index(i).ok())
+        .filter(|device| !is_litz(device))
         .filter_map(|device| {
             Endpoint::new(
                 device.get_id().ok()?,
@@ -36,6 +45,9 @@ pub fn select(route: &Route) -> Result<Device> {
     };
     if device.get_direction() != Direction::Render {
         return Err("the chosen device is not an output".into());
+    }
+    if is_litz(&device) {
+        return Err("Microphone loopback is not a listening source".into());
     }
     Ok(device)
 }
