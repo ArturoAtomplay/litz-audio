@@ -67,10 +67,10 @@ begin
   Result := not RegQueryStringValue(HKLM, '{#EnvironmentKey}', 'Path', Paths) or (PathPosition(Paths, ExpandConstant('{app}')) = 0);
 end;
 
-procedure RemoveLegacyClasses(Base: String);
+procedure RemoveLegacyClasses(ClassesBase: String);
 begin
-  RegDeleteKeyIncludingSubkeys(HKU, Base + '\Software\Classes\AppUserModelId\LitzAudio');
-  RegDeleteKeyIncludingSubkeys(HKU, Base + '\Software\Classes\CLSID\{BFD99F34-90AE-4D6D-A33A-6EB4D6FCC2A4}');
+  RegDeleteKeyIncludingSubkeys(HKU, ClassesBase + '\AppUserModelId\LitzAudio');
+  RegDeleteKeyIncludingSubkeys(HKU, ClassesBase + '\CLSID\{BFD99F34-90AE-4D6D-A33A-6EB4D6FCC2A4}');
 end;
 
 procedure RemoveLegacyEntries(Base: String);
@@ -94,7 +94,20 @@ begin
       RegWriteExpandStringValue(HKU, Base + '\Environment', 'Path', Copy(Paths, 2, Length(Paths) - 2));
     end;
   end;
-  RemoveLegacyClasses(Base);
+  if SameText(ExtractFileName(OldAppDir), 'Litz Audio') then
+  begin
+    DeleteFile(OldAppDir + '\litzd.exe');
+    DeleteFile(OldAppDir + '\litzdw.exe');
+    DeleteFile(OldAppDir + '\DeepFilterNet3_onnx.tar.gz');
+    DeleteFile(OldAppDir + '\litz.png');
+    DeleteFile(OldAppDir + '\LICENSE');
+    DeleteFile(OldAppDir + '\THIRD_PARTY_NOTICES');
+    DeleteFile(OldAppDir + '\THIRD_PARTY_LICENSES.txt');
+    DeleteFile(OldAppDir + '\unins000.exe');
+    DeleteFile(OldAppDir + '\unins000.dat');
+    RemoveDir(OldAppDir);
+  end;
+  RemoveLegacyClasses(Base + '\Software\Classes');
   RegDeleteKeyIncludingSubkeys(HKU, Base + '\' + '{#LegacyUninstallKey}');
 end;
 
@@ -110,7 +123,7 @@ begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM litzd.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Launched := Exec(ExpandConstant('{app}\litzd.exe'), 'uninstall-driver', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   if not Launched or ((ResultCode <> 0) and (ResultCode <> 3010)) then
-    MsgBox('Litz Microphone could not be removed (error ' + IntToStr(ResultCode) + '). Run litzd uninstall-driver in an administrator terminal to retry, then restart Windows.', mbError, MB_OK)
+    MsgBox('Litz Microphone could not be removed (error ' + IntToStr(ResultCode) + '). Before continuing, open an administrator terminal and run "' + ExpandConstant('{app}\litzd.exe') + '" uninstall-driver to retry, then restart Windows. If you continue without retrying, reinstall Litz afterwards to run that command again.', mbError, MB_OK)
   else
     DriverNeedsRestart := ResultCode = 3010;
   if not RegQueryStringValue(HKLM, '{#EnvironmentKey}', 'Path', Paths) then
@@ -141,7 +154,7 @@ begin
     for Index := 0 to GetArrayLength(Sids) - 1 do
     begin
       Sid := Sids[Index];
-      if (Pos('S-1-5-21-', Sid) = 1) and (Pos('.bak', Sid) = 0) then
+      if ((Pos('S-1-5-21-', Sid) = 1) or (Pos('S-1-12-1-', Sid) = 1)) and (Pos('.bak', Sid) = 0) then
       begin
         if RegKeyExists(HKU, Sid) then
           RemoveLegacyEntries(Sid)
@@ -155,6 +168,14 @@ begin
           end
           else
             Log('Could not load a legacy profile hive to clean it: ' + Sid);
+          if Exec(ExpandConstant('{sys}\reg.exe'), 'load HKU\LitzLegacyClasses "' + ProfilePath + '\AppData\Local\Microsoft\Windows\UsrClass.dat"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+          begin
+            RemoveLegacyClasses('LitzLegacyClasses');
+            if not Exec(ExpandConstant('{sys}\reg.exe'), 'unload HKU\LitzLegacyClasses', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+              Log('Could not unload the temporary legacy classes hive; restart Windows to release it.');
+          end
+          else
+            Log('Could not load a legacy classes hive to clean it: ' + Sid);
         end;
       end;
     end;
