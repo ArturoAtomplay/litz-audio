@@ -94,21 +94,7 @@ begin
       RegWriteExpandStringValue(HKU, Base + '\Environment', 'Path', Copy(Paths, 2, Length(Paths) - 2));
     end;
   end;
-  if SameText(ExtractFileName(OldAppDir), 'Litz Audio') then
-  begin
-    DeleteFile(OldAppDir + '\litzd.exe');
-    DeleteFile(OldAppDir + '\litzdw.exe');
-    DeleteFile(OldAppDir + '\DeepFilterNet3_onnx.tar.gz');
-    DeleteFile(OldAppDir + '\litz.png');
-    DeleteFile(OldAppDir + '\LICENSE');
-    DeleteFile(OldAppDir + '\THIRD_PARTY_NOTICES');
-    DeleteFile(OldAppDir + '\THIRD_PARTY_LICENSES.txt');
-    DeleteFile(OldAppDir + '\unins000.exe');
-    DeleteFile(OldAppDir + '\unins000.dat');
-    RemoveDir(OldAppDir);
-  end;
   RemoveLegacyClasses(Base + '\Software\Classes');
-  RegDeleteKeyIncludingSubkeys(HKU, Base + '\' + '{#LegacyUninstallKey}');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
