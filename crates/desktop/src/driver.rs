@@ -163,7 +163,7 @@ fn all_devices() -> io::Result<DeviceSet> {
 /// because the old driver was in use.
 pub fn install(inf: &Path) -> io::Result<bool> {
     let inf = wide(&std::path::absolute(inf)?.to_string_lossy());
-    let mut created = false;
+    let mut created: Option<u32> = None;
     if all_devices()?.ours().is_empty() {
         let mut class = GUID::from_u128(0);
         let mut class_name = [0u16; MAX_CLASS_NAME_LEN as usize];
@@ -208,7 +208,7 @@ pub fn install(inf: &Path) -> io::Result<bool> {
         })?;
         // SAFETY: `device` belongs to the open set.
         check(unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, &device) })?;
-        created = true;
+        created = Some(device.DevInst);
     }
     let id = wide(HARDWARE_ID);
     let mut restart = 0;
@@ -223,16 +223,19 @@ pub fn install(inf: &Path) -> io::Result<bool> {
         )
     });
     match updated {
-        Err(e) if e.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) && !created => Ok(false),
+        Err(e) if e.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) && created.is_none() => {
+            Ok(false)
+        }
         Err(error) => {
-            if created {
-                // None existed before this call, so all found are the new one.
+            if let Some(devinst) = created {
                 if let Ok(set) = all_devices() {
                     for device in set.ours() {
-                        let mut ignored = 0;
-                        // SAFETY: `device` was enumerated from the open set.
-                        unsafe {
-                            DiUninstallDevice(ptr::null_mut(), set.0, &device, 0, &mut ignored);
+                        if device.DevInst == devinst {
+                            let mut ignored = 0;
+                            // SAFETY: `device` was enumerated from the open set.
+                            unsafe {
+                                DiUninstallDevice(ptr::null_mut(), set.0, &device, 0, &mut ignored);
+                            }
                         }
                     }
                 }
