@@ -2,6 +2,7 @@ package audio.litz
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import audio.litz.data.IdentityStore
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors

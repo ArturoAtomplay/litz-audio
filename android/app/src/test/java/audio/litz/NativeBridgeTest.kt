@@ -1,8 +1,10 @@
 package audio.litz
 
+import audio.litz.discovery.PROTOCOL_VERSION
 import audio.litz.native.Engine
 import audio.litz.native.Failure
 import audio.litz.native.Listen
+import audio.litz.native.Microphone
 import audio.litz.native.Pairing
 import audio.litz.native.SessionState
 import audio.litz.native.Settings
@@ -12,6 +14,7 @@ import audio.litz.native.manualEndpoint
 import audio.litz.native.mdnsHost
 import audio.litz.native.registryCreate
 import audio.litz.native.registryPhone
+import audio.litz.session.stopped
 import kotlin.concurrent.thread
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -28,11 +31,19 @@ class NativeBridgeTest {
         assertTrue(phone.certificate.isNotEmpty() && phone.desktop.isEmpty())
         Engine(phone.copy(desktop = phone.certificate, endpoint = "127.0.0.1:9")).use { engine ->
             val status =
-                engine.set(Settings(mic = true, listen = Listen.OFF, reconnect = false)).status
+                engine
+                    .set(
+                        Settings(
+                            microphone = Microphone(enabled = true),
+                            listen = Listen.OFF,
+                            reconnect = false,
+                        )
+                    )
+                    .status
             assertFalse(status.microphone.running)
             assertNotNull(status.error)
             val stopped = engine.stop().status
-            assertFalse(stopped.desired.mic)
+            assertFalse(stopped.desired.microphone.enabled)
             assertEquals(SessionState.IDLE, stopped.state)
         }
     }
@@ -42,7 +53,13 @@ class NativeBridgeTest {
         val phone = registryPhone(registryCreate())
         Engine(phone.copy(desktop = phone.certificate, endpoint = "127.0.0.1:9")).use { engine ->
             val first = engine.changes(0UL)
-            engine.set(Settings(mic = true, listen = Listen.OFF, reconnect = false))
+            engine.set(
+                Settings(
+                    microphone = Microphone(enabled = true),
+                    listen = Listen.OFF,
+                    reconnect = false,
+                )
+            )
             val next = engine.changes(first.version)
             assertTrue(next.version > first.version)
             assertNotNull(next.status.error)

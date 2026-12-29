@@ -1,6 +1,10 @@
 package audio.litz
 
 import audio.litz.native.Suppression
+import audio.litz.ui.VoiceField
+import audio.litz.ui.VoicePreferences
+import audio.litz.ui.rebaseVoiceDraft
+import audio.litz.ui.voiceChangedFields
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

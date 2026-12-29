@@ -34,6 +34,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.edit
+import audio.litz.ui.SettingRow
 
 private const val SUPPORT_URL = "https://ko-fi.com/arturoatomplay"
 private const val SNOOZE_MS = 30L * 24 * 60 * 60 * 1000

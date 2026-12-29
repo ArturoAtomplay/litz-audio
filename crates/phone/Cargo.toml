@@ -25,7 +25,7 @@ serde_json.workspace = true
 uniffi = { workspace = true, features = ["macro-scaffolding"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-libc = "=0.2.191"
+libc = "=0.2.192"
 
 [lints]
 workspace = true

@@ -587,9 +587,11 @@ mod tests {
         let (commands, work) = CommandSender::channel();
         let notify = commands.notifier();
         let signal = Arc::new(Signal::new().unwrap());
-        let woken = || {
+        let woken = |timeout| {
             // SAFETY: the test holds the signal open across the check.
-            unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(signal.0, 0) == 0 }
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObject(signal.0, timeout) == 0
+            }
         };
         let missing = Route::Mirror {
             name: Some("no such output".into()),
@@ -633,9 +635,9 @@ mod tests {
             .unwrap();
         let handed = ready.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(handed, Ready::Route(None, ..)));
-        assert!(woken(), "handed work must wake the audio loop");
+        assert!(woken(10_000), "handed work must wake the audio loop");
         drop(commands);
         devices.join().unwrap();
-        assert!(woken(), "a stopped device thread must wake the audio loop");
+        assert!(woken(0), "a stopped device thread must wake the audio loop");
     }
 }

@@ -23,7 +23,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import audio.litz.discovery.DebuggingSetup
+import audio.litz.discovery.VERSION
 import audio.litz.native.Settings
+import audio.litz.session.SessionViewModel
+import audio.litz.session.streaming
+import audio.litz.ui.DevicesApp
+import audio.litz.ui.LitzTheme
+import audio.litz.ui.UiText
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -84,7 +91,7 @@ class MainActivity : ComponentActivity() {
                         pending = null
                         val lan = !needsLocalNetwork()
                         val mic =
-                            next?.mic != true ||
+                            next?.microphone?.enabled != true ||
                                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                                     PackageManager.PERMISSION_GRANTED
                         if (lan && mic) {
@@ -99,7 +106,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val needed = buildList {
                         if (
-                            settings?.mic == true &&
+                            settings?.microphone?.enabled == true &&
                                 checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
                                     PackageManager.PERMISSION_GRANTED
                         )

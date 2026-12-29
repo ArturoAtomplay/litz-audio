@@ -94,7 +94,9 @@ impl Processor {
         }
     }
     pub fn reset(&mut self, algorithm: Suppression) -> Result<()> {
-        if let Self::DeepFilterNet { active, pristine } = self {
+        if let Self::DeepFilterNet { active, pristine } = self
+            && algorithm == Suppression::DeepFilterNet
+        {
             *active = pristine.clone();
         } else {
             *self = Self::try_new(algorithm)?;
@@ -167,5 +169,7 @@ mod tests {
             output_energy > input_energy * 0.001,
             "DeepFilterNet exceeded its live attenuation limit"
         );
+        processor.reset(Suppression::None).unwrap();
+        assert!(matches!(processor, Processor::None));
     }
 }
