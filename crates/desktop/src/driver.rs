@@ -258,10 +258,10 @@ pub fn uninstall() -> io::Result<bool> {
         restart |= device_restart != 0;
     }
     for package in packages()? {
-        let name: Vec<u16> = package.encode_wide().chain([0]).collect();
+        let name: Vec<u16> = package.as_os_str().encode_wide().chain([0]).collect();
         let mut reboot = 0;
         // SAFETY: a NUL-terminated INF path in the driver store; `reboot` outlives the call.
-        check(unsafe { DiUninstallDriverW(name.as_ptr(), 0, &mut reboot) })?;
+        check(unsafe { DiUninstallDriverW(ptr::null_mut(), name.as_ptr(), 0, &mut reboot) })?;
         restart |= reboot != 0;
     }
     Ok(restart)
