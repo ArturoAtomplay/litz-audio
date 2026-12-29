@@ -63,6 +63,8 @@ class CStream : public IMiniportWaveRTStreamNotification,
     LONGLONG m_Start;
     ULONGLONG m_Frames;
     ULONGLONG m_Packets;
+    ULONGLONG m_NewestPacket;
+    LONGLONG m_NewestPacketTime;
     ULONG m_LastReadPacket;
 };
 

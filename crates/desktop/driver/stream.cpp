@@ -10,6 +10,18 @@ NTSTATUS CStream::Init(_In_ PPORTWAVERTSTREAM PortStream) {
     PAGED_CODE();
     m_PortStream = PortStream;
     m_State = KSSTATE_STOP;
+    m_Buffer = nullptr;
+    m_BufferBytes = 0;
+    m_PacketCount = 0;
+    m_PacketFrames = 0;
+    m_Frames = 0;
+    m_Packets = 0;
+    m_NewestPacket = 0;
+    m_NewestPacketTime = 0;
+    m_Start = 0;
+    for (PKEVENT &event : m_Events) {
+        event = nullptr;
+    }
     m_LastReadPacket = ULONG_MAX;
     KeQueryPerformanceCounter(reinterpret_cast<PLARGE_INTEGER>(&m_Frequency));
     KeInitializeSpinLock(&m_Lock);
@@ -75,6 +87,10 @@ CStream::AllocateAudioBuffer(_In_ ULONG RequestedSize, _Out_ PMDL *AudioBufferMd
     highest.QuadPart = MAXULONG;
     PMDL mdl = m_PortStream->AllocatePagesForMdl(highest, RequestedSize);
     if (mdl == nullptr) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (MmGetMdlByteCount(mdl) < RequestedSize) {
+        m_PortStream->FreePagesFromMdl(mdl);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     m_Buffer = static_cast<PUCHAR>(m_PortStream->MapAllocatedPages(mdl, MmCached));
@@ -179,8 +195,7 @@ LONGLONG CStream::Ticks(ULONGLONG Frames) const {
            static_cast<LONGLONG>(Frames % kSampleRate) * m_Frequency / kSampleRate;
 }
 
-// Fills the buffer up to the frame due at `Now` from the feed. Caller holds
-// m_Lock; the feed's lock nests inside it.
+// Caller holds m_Lock; the feed's lock nests inside it.
 void CStream::Advance(LONGLONG Now) {
     if (m_State != KSSTATE_RUN || m_BufferBytes == 0) {
         return;
@@ -202,12 +217,21 @@ void CStream::Advance(LONGLONG Now) {
         bytes -= run;
     }
     m_Frames = due;
-    if (m_PacketCount != 0) {
-        m_Packets = m_Frames / m_PacketFrames;
+    ULONGLONG packets = m_PacketCount != 0 ? m_Frames / m_PacketFrames : m_Packets;
+    if (packets == 0 || packets == m_Packets) {
+        return;
+    }
+    m_Packets = packets;
+    // Stored at completion: RUN recomputes m_Start after a pause.
+    m_NewestPacket = packets;
+    m_NewestPacketTime = m_Start + Ticks((packets - 1) * m_PacketFrames);
+    for (PKEVENT event : m_Events) {
+        if (event != nullptr) {
+            KeSetEvent(event, 0, FALSE);
+        }
     }
 }
 
-// Schedules the next tick at the end of the packet now being filled.
 void CStream::Arm(LONGLONG Now) {
     LONGLONG due = m_Start + Ticks((m_Frames / m_PacketFrames + 1) * m_PacketFrames) - Now;
     LONGLONG hns =
@@ -225,15 +249,7 @@ void CStream::Tick(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context) {
     KeAcquireSpinLock(&stream->m_Lock, &irql);
     if (stream->m_State == KSSTATE_RUN && stream->m_PacketCount != 0) {
         LONGLONG now = Now();
-        ULONGLONG before = stream->m_Packets;
         stream->Advance(now);
-        if (stream->m_Packets != before) {
-            for (PKEVENT event : stream->m_Events) {
-                if (event != nullptr) {
-                    KeSetEvent(event, 0, FALSE);
-                }
-            }
-        }
         stream->Arm(now);
     }
     KeReleaseSpinLock(&stream->m_Lock, irql);
@@ -250,6 +266,7 @@ STDMETHODIMP_(NTSTATUS) CStream::SetState(_In_ KSSTATE State) {
     case KSSTATE_STOP:
         m_Frames = 0;
         m_Packets = 0;
+        m_NewestPacket = 0;
         m_LastReadPacket = ULONG_MAX;
         break;
     case KSSTATE_PAUSE:
@@ -264,10 +281,11 @@ STDMETHODIMP_(NTSTATUS) CStream::SetState(_In_ KSSTATE State) {
     m_State = State;
     if (State == KSSTATE_RUN && m_PacketCount != 0) {
         Arm(now);
+    } else if (State != KSSTATE_RUN) {
+        ExCancelTimer(m_Timer, nullptr);
     }
     KeReleaseSpinLock(&m_Lock, irql);
     if (State != KSSTATE_RUN) {
-        ExCancelTimer(m_Timer, nullptr);
         FeedCaptureStop();
     }
     return STATUS_SUCCESS;
@@ -284,8 +302,7 @@ STDMETHODIMP_(NTSTATUS) CStream::GetPosition(_Out_ PKSAUDIO_POSITION Position) {
     return STATUS_SUCCESS;
 }
 
-// Reports the newest completed packet. With the engine's two packets per
-// buffer, an older one is already being overwritten, so a late reader skips.
+// Only the newest packet: with two packets per buffer, older ones are overwritten.
 NTSTATUS CStream::GetReadPacket(_Out_ ULONG *PacketNumber, _Out_ DWORD *Flags,
                                 _Out_ ULONG64 *PerformanceCounterValue, _Out_ BOOL *MoreData) {
     *Flags = 0;
@@ -307,8 +324,9 @@ NTSTATUS CStream::GetReadPacket(_Out_ ULONG *PacketNumber, _Out_ DWORD *Flags,
     }
     m_LastReadPacket = available;
     *PacketNumber = available;
-    *PerformanceCounterValue =
-        static_cast<ULONG64>(m_Start + Ticks((packets - 1) * m_PacketFrames));
+    *PerformanceCounterValue = static_cast<ULONG64>(
+        packets == m_NewestPacket ? m_NewestPacketTime
+                                  : m_Start + Ticks((packets - 1) * m_PacketFrames));
     KeReleaseSpinLock(&m_Lock, irql);
     return STATUS_SUCCESS;
 }

@@ -27,7 +27,7 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <DriverVersion>1.0.0</DriverVersion>
+    <DriverVersion>1.0.1</DriverVersion>
     <SignMode Condition="'$(SignMode)' == ''">Off</SignMode>
     <TargetName>litzaudio</TargetName>
     <OutDir>$(MSBuildProjectDirectory)\out\$(Configuration)\</OutDir>
