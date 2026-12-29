@@ -1,5 +1,5 @@
 use std::{
-    ffi::{OsString, c_void},
+    ffi::c_void,
     fs, io,
     os::windows::{
         ffi::OsStrExt,
@@ -10,14 +10,14 @@ use std::{
 };
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     DICD_GENERATE_ID, DIF_REGISTERDEVICE, DIGCF_ALLCLASSES, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
-    DiUninstallDevice, HDEVINFO, INF_STYLE_WIN4, INFCONTEXT, INSTALLFLAG_NONINTERACTIVE,
-    MAX_CLASS_NAME_LEN, SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
-    SP_DEVINFO_DATA, SPDRP_HARDWAREID, SetupCloseInfFile, SetupDiCallClassInstaller,
-    SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW, SetupDiDestroyDeviceInfoList,
-    SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW, SetupDiGetINFClassW,
-    SetupDiSetDeviceRegistryPropertyW, SetupFindFirstLineW, SetupGetStringFieldW,
-    SetupOpenInfFileW, SetupUninstallOEMInfW, UpdateDriverForPlugAndPlayDevicesW,
+    DiUninstallDevice, DiUninstallDriverW, HDEVINFO, INF_STYLE_WIN4, INFCONTEXT,
+    INSTALLFLAG_NONINTERACTIVE, MAX_CLASS_NAME_LEN, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SPDRP_HARDWAREID, SetupCloseInfFile,
+    SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiEnumDeviceInterfaces,
+    SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
+    SetupDiGetINFClassW, SetupDiSetDeviceRegistryPropertyW, SetupFindFirstLineW,
+    SetupGetStringFieldW, SetupOpenInfFileW, UpdateDriverForPlugAndPlayDevicesW,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_NO_MORE_ITEMS, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
@@ -52,7 +52,6 @@ impl DeviceSet {
         }
     }
 
-    /// Every device, present or not, whose hardware IDs include ours.
     fn ours(&self) -> Vec<SP_DEVINFO_DATA> {
         let mut found = Vec::new();
         for index in 0.. {
@@ -164,6 +163,7 @@ fn all_devices() -> io::Result<DeviceSet> {
 /// because the old driver was in use.
 pub fn install(inf: &Path) -> io::Result<bool> {
     let inf = wide(&std::path::absolute(inf)?.to_string_lossy());
+    let mut created = false;
     if all_devices()?.ours().is_empty() {
         let mut class = GUID::from_u128(0);
         let mut class_name = [0u16; MAX_CLASS_NAME_LEN as usize];
@@ -208,6 +208,7 @@ pub fn install(inf: &Path) -> io::Result<bool> {
         })?;
         // SAFETY: `device` belongs to the open set.
         check(unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set.0, &device) })?;
+        created = true;
     }
     let id = wide(HARDWARE_ID);
     let mut restart = 0;
@@ -222,7 +223,22 @@ pub fn install(inf: &Path) -> io::Result<bool> {
         )
     });
     match updated {
-        Err(e) if e.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) && !created => Ok(false),
+        Err(error) => {
+            if created {
+                // None existed before this call, so all found are the new one.
+                if let Ok(set) = all_devices() {
+                    for device in set.ours() {
+                        let mut ignored = 0;
+                        // SAFETY: `device` was enumerated from the open set.
+                        unsafe {
+                            DiUninstallDevice(ptr::null_mut(), set.0, &device, 0, &mut ignored);
+                        }
+                    }
+                }
+            }
+            Err(error)
+        }
         result => result.map(|()| restart != 0),
     }
 }
@@ -232,25 +248,27 @@ pub fn install(inf: &Path) -> io::Result<bool> {
 /// elevated process. Returns whether Windows needs a restart to finish.
 pub fn uninstall() -> io::Result<bool> {
     let set = all_devices()?;
-    let mut restart = 0;
+    let mut restart = false;
     for device in set.ours() {
         let mut device_restart = 0;
         // SAFETY: `device` was enumerated from the open set.
         check(unsafe {
             DiUninstallDevice(ptr::null_mut(), set.0, &device, 0, &mut device_restart)
         })?;
-        restart |= device_restart;
+        restart |= device_restart != 0;
     }
     for package in packages()? {
         let name: Vec<u16> = package.encode_wide().chain([0]).collect();
-        // SAFETY: a NUL-terminated published INF name; no other arguments.
-        check(unsafe { SetupUninstallOEMInfW(name.as_ptr(), 0, ptr::null()) })?;
+        let mut reboot = 0;
+        // SAFETY: a NUL-terminated INF path in the driver store; `reboot` outlives the call.
+        check(unsafe { DiUninstallDriverW(name.as_ptr(), 0, &mut reboot) })?;
+        restart |= reboot != 0;
     }
-    Ok(restart != 0)
+    Ok(restart)
 }
 
-/// Published names (oemN.inf) of the packages this driver's INF created.
-fn packages() -> io::Result<Vec<OsString>> {
+/// Paths of the published (oemN.inf) packages this driver's INF created.
+fn packages() -> io::Result<Vec<PathBuf>> {
     let root = std::env::var_os("SystemRoot")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SystemRoot is not set"))?;
     let directory = PathBuf::from(root).join("INF");
@@ -259,7 +277,7 @@ fn packages() -> io::Result<Vec<OsString>> {
         let name = entry?.file_name();
         let lower = name.to_string_lossy().to_ascii_lowercase();
         if lower.starts_with("oem") && lower.ends_with(".inf") && is_ours(&directory.join(&name)) {
-            found.push(name);
+            found.push(directory.join(&name));
         }
     }
     Ok(found)
