@@ -78,6 +78,17 @@ jobs:
               throw "Driver package file is not validly signed: packaging/windows/driver/$file"
             }
           }
+          $signtool = (Get-Command signtool -ErrorAction SilentlyContinue)?.Source
+          if (-not $signtool) {
+            $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool) {
+            throw "signtool not found; cannot verify litzaudio.inf against litzaudio.cat"
+          }
+          & $signtool verify /c "packaging\windows\driver\litzaudio.cat" "packaging\windows\driver\litzaudio.inf"
+          if ($LASTEXITCODE -ne 0) {
+            throw "litzaudio.inf does not match the signed catalog litzaudio.cat"
+          }
       - name: Installer
         shell: pwsh
         run: |
