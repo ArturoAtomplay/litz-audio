@@ -227,15 +227,15 @@ pub fn install(inf: &Path) -> io::Result<bool> {
             Ok(false)
         }
         Err(error) => {
-            if let Some(devinst) = created {
-                if let Ok(set) = all_devices() {
-                    for device in set.ours() {
-                        if device.DevInst == devinst {
-                            let mut ignored = 0;
-                            // SAFETY: `device` was enumerated from the open set.
-                            unsafe {
-                                DiUninstallDevice(ptr::null_mut(), set.0, &device, 0, &mut ignored);
-                            }
+            if let Some(devinst) = created
+                && let Ok(set) = all_devices()
+            {
+                for device in set.ours() {
+                    if device.DevInst == devinst {
+                        let mut ignored = 0;
+                        // SAFETY: `device` was enumerated from the open set.
+                        unsafe {
+                            DiUninstallDevice(ptr::null_mut(), set.0, &device, 0, &mut ignored);
                         }
                     }
                 }
