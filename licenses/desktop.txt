@@ -1314,7 +1314,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License
-Used by: either 1.19.0, itertools 0.12.1, itertools 0.13.0, itertools 0.15.0, maplit 1.0.2, rawpointer 0.2.1
+Used by: either 1.19.0, itertools 0.12.1, itertools 0.15.0, maplit 1.0.2, rawpointer 0.2.1
 --------------------------------------------------------------------------------
 Copyright (c) 2015
 
@@ -2648,7 +2648,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 ================================================================================
 MIT License
-Used by: zbus 6.9.0, zbus_macros 6.9.0, zbus_utils 6.2.0
+Used by: zbus 6.10.0, zbus_macros 6.11.1, zbus_utils 6.2.2
 --------------------------------------------------------------------------------
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -2790,7 +2790,7 @@ DEALINGS IN THE SOFTWARE.
 
 ================================================================================
 MIT License
-Used by: zruntime 0.2.5
+Used by: zruntime 0.3.1
 --------------------------------------------------------------------------------
 Copyright (c) 2026 Zeeshan Ali Khan & zruntime contributors
 
@@ -2818,9 +2818,10 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-The broadcast channel (`src/broadcast.rs`), its tests (`src/tests/broadcast.rs`) and its
-benchmark (`benches/broadcast.rs`) come from the async-broadcast crate
-(https://github.com/smol-rs/async-broadcast), under the license above and this notice:
+The broadcast channel (`src/broadcast/` and `src/sync/broadcast.rs`), its tests
+(`src/tests/broadcast.rs`) and its benchmark (`benches/broadcast.rs`) come from the
+async-broadcast crate (https://github.com/smol-rs/async-broadcast), under the license above and
+this notice:
 
 Copyright (c) 2020 Yoshua Wuyts, Stjepan Glavina & Zeeshan Ali Khan
 
