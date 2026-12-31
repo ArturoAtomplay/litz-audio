@@ -196,14 +196,14 @@ internal fun VoiceControls(
                     stringResource(R.string.noise_suppression_rnnoise_description),
                 ),
                 Triple(
-                    Suppression.FAST_ENHANCER_BASE,
-                    "FastEnhancer Base",
-                    stringResource(R.string.noise_suppression_fastenhancer_base_description),
-                ),
-                Triple(
                     Suppression.DEEP_FILTER_NET,
                     "DeepFilterNet",
                     stringResource(R.string.noise_suppression_deep_filter_description),
+                ),
+                Triple(
+                    Suppression.FAST_ENHANCER_BASE,
+                    "FastEnhancer Base",
+                    stringResource(R.string.noise_suppression_fastenhancer_base_description),
                 ),
             )
             .filter { it.first in supported }
