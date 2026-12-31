@@ -32,8 +32,12 @@ jobs:
       - name: DeepFilterNet model
         shell: bash
         run: packaging/fetch-model.sh target/model
+      - name: FastEnhancer Base model
+        shell: bash
+        run: packaging/fetch-fastenhancer-model.sh target/model
       - run: cargo clippy --locked -p litz-core -p litzd --all-targets --all-features -- -D warnings
       - run: cargo test --locked -p litz-core -p litzd --all-features
+      - run: cargo build --locked -p litzd
       - name: Windows installer
         if: runner.os == 'Windows'
         shell: pwsh

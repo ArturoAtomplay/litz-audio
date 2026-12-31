@@ -3,6 +3,8 @@ use litz_core::protocol::{FRAME, Suppression};
 use nnnoiseless::DenoiseState;
 use std::path::PathBuf;
 
+#[cfg(any(feature = "fastenhancer", test))]
+pub(super) const FASTENHANCER_LATENCY: usize = 1024;
 const DEEP_FILTER_MODEL: &str = "DeepFilterNet3_onnx.tar.gz";
 // DeepFilterNet's local SNR, -15 to 35 dB, as a speech probability: noise
 // stays below 5 dB, where it reaches 0.5, and most speech frames above.
@@ -10,6 +12,10 @@ const DEEP_FILTER_NOISE_SNR_DB: f32 = -5.0;
 const DEEP_FILTER_SNR_SPAN_DB: f32 = 20.0;
 
 pub fn deep_filter_model() -> Option<PathBuf> {
+    model_file(DEEP_FILTER_MODEL)
+}
+
+pub(super) fn model_file(filename: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     let exe_dir = exe.as_deref().and_then(std::path::Path::parent);
     let user = std::env::var_os("XDG_DATA_HOME")
@@ -24,11 +30,10 @@ pub fn deep_filter_model() -> Option<PathBuf> {
     ]
     .into_iter()
     .flatten()
-    .map(|dir| dir.join(DEEP_FILTER_MODEL))
+    .map(|dir| dir.join(filename))
     .find(|path| path.is_file())
 }
 
-/// Denoises a frame in place and returns the probability that it is speech.
 pub(super) fn rnnoise(state: &mut DenoiseState, samples: &mut [f32; FRAME]) -> f32 {
     // RNNoise uses signed 16-bit amplitude, represented as floats.
     let input = samples.map(|sample| sample * 32768.0);
@@ -42,6 +47,7 @@ pub(super) fn rnnoise(state: &mut DenoiseState, samples: &mut [f32; FRAME]) -> f
 pub(super) enum Processor {
     None,
     Rnnoise(Box<DenoiseState<'static>>),
+    FastEnhancer(Box<super::fastenhancer::Adapter>),
     DeepFilterNet {
         active: Box<df::tract::DfTract>,
         pristine: Box<df::tract::DfTract>,
@@ -52,6 +58,9 @@ impl Processor {
         Ok(match algorithm {
             Suppression::None => Self::None,
             Suppression::Rnnoise => Self::Rnnoise(DenoiseState::new()),
+            Suppression::FastEnhancerBase => {
+                Self::FastEnhancer(Box::new(super::fastenhancer::Adapter::try_new()?))
+            }
             Suppression::DeepFilterNet => {
                 let path = deep_filter_model().ok_or("DeepFilterNet model not installed")?;
                 let params = df::tract::DfParams::new(path)
@@ -73,11 +82,14 @@ impl Processor {
             }
         })
     }
-    /// Denoises in place and returns how likely the input is speech.
     pub fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<Option<f32>> {
         match self {
             Self::None => Ok(None),
             Self::Rnnoise(processor) => Ok(Some(rnnoise(processor, samples))),
+            Self::FastEnhancer(processor) => {
+                processor.process(samples)?;
+                Ok(None)
+            }
             Self::DeepFilterNet { active: p, .. } => {
                 let input = *samples;
                 let input = ndarray::ArrayView2::from_shape((1, FRAME), &input)
@@ -93,7 +105,16 @@ impl Processor {
             }
         }
     }
+    pub(super) fn output_is_delayed(&self) -> bool {
+        matches!(self, Self::FastEnhancer(_))
+    }
     pub fn reset(&mut self, algorithm: Suppression) -> Result<()> {
+        if let Self::FastEnhancer(processor) = self
+            && algorithm == Suppression::FastEnhancerBase
+        {
+            processor.reset();
+            return Ok(());
+        }
         if let Self::DeepFilterNet { active, pristine } = self
             && algorithm == Suppression::DeepFilterNet
         {

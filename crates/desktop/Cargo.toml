@@ -8,6 +8,9 @@ publish = false
 
 [features]
 test-tone = []
+# Experimental, local evaluation only. Release workflows and packaging never
+# enable it, and it ships no weights.
+fastenhancer = []
 
 [dependencies]
 litz-core = { path = "../core" }

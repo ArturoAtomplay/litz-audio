@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod audit;
+mod fastenhancer;
 mod filter;
 mod gate;
 mod level;
@@ -9,6 +10,7 @@ mod pipeline;
 mod suppression;
 mod worker;
 
+pub use fastenhancer::available as available_fastenhancer;
 pub use level::Level;
 pub use suppression::deep_filter_model;
 pub use worker::Worker;

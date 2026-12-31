@@ -200,6 +200,11 @@ internal fun VoiceControls(
                     "DeepFilterNet",
                     stringResource(R.string.noise_suppression_deep_filter_description),
                 ),
+                Triple(
+                    Suppression.FAST_ENHANCER_BASE,
+                    "FastEnhancer Base",
+                    stringResource(R.string.noise_suppression_fastenhancer_base_description),
+                ),
             )
             .filter { it.first in supported }
     val thresholdLabel = stringResource(R.string.voice_threshold)

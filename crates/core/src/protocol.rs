@@ -406,6 +406,7 @@ pub enum Suppression {
     None,
     Rnnoise,
     DeepFilterNet,
+    FastEnhancerBase,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Code {
@@ -779,6 +780,25 @@ mod tests {
         let long = media_text(&"ñ".repeat(MAX_MEDIA_TEXT + 5)).unwrap();
         assert_eq!(long.chars().count(), MAX_MEDIA_TEXT);
     }
+    #[test]
+    fn fastenhancer_suppression_roundtrips() {
+        let algorithm = Suppression::FastEnhancerBase;
+        let wire = "fast_enhancer_base";
+        assert_eq!(serde_json::to_value(algorithm).unwrap(), wire);
+        let settings = VoiceSettings {
+            suppression: algorithm,
+            ..VoiceSettings::default()
+        };
+        let payload = serde_json::to_string(&settings).unwrap();
+        assert_eq!(
+            serde_json::from_str::<VoiceSettings>(&payload)
+                .unwrap()
+                .suppression,
+            algorithm
+        );
+        assert!(settings.enabled());
+    }
+
     #[test]
     fn framing_and_validation() {
         let record = Record::new(7, Message::GetState {});

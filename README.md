@@ -95,11 +95,14 @@ From then on Litz turns wireless debugging on while you listen to the phone and 
 You need Rust (the version is pinned in `rust-toolchain.toml`). On Linux you also need the PipeWire and PulseAudio headers, `pkg-config` and `libclang`. With Nix, `nix develop` gives you all of it.
 
 ```sh
-packaging/fetch-model.sh target/model    # DeepFilterNet model, for tests
-export LITZ_DATA_DIR=$PWD/target/model   # nix develop sets this for you
+packaging/fetch-model.sh target/model             # DeepFilterNet model, for tests
+packaging/fetch-fastenhancer-model.sh target/model # experimental FastEnhancer Base model
+export LITZ_DATA_DIR=$PWD/target/model            # nix develop sets this for you
 cargo build --release -p litzd
 cargo test -p litz-core -p litzd
 ```
+
+Build with `--features fastenhancer` for the experimental FastEnhancer Base denoiser (not in release builds; it needs a matching phone build, and its weights license is not cleared — see [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)).
 
 The Android app lives in `android/`. It needs JDK 17, the Android SDK and NDK, and `cargo-ndk`. `nix develop .#android` sets them up.
 
