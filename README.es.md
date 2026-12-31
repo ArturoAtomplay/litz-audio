@@ -95,11 +95,14 @@ A partir de ahí, Litz enciende la depuración inalámbrica mientras escuchas el
 Necesitas Rust (la versión está fijada en `rust-toolchain.toml`). En Linux también hacen falta los headers de PipeWire y PulseAudio, `pkg-config` y `libclang`. Con Nix, `nix develop` te da todo.
 
 ```sh
-packaging/fetch-model.sh target/model    # modelo de DeepFilterNet, para los tests
-export LITZ_DATA_DIR=$PWD/target/model   # nix develop lo configura por ti
+packaging/fetch-model.sh target/model             # modelo de DeepFilterNet, para los tests
+packaging/fetch-fastenhancer-model.sh target/model # modelo experimental FastEnhancer Base
+export LITZ_DATA_DIR=$PWD/target/model            # nix develop lo configura por ti
 cargo build --release -p litzd
 cargo test -p litz-core -p litzd
 ```
+
+Compila con `--features fastenhancer` para el denoiser experimental FastEnhancer Base (no va en las versiones de lanzamiento; necesita una build del teléfono correspondiente y la licencia de sus pesos no está aclarada — consulta [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)).
 
 La app de Android está en `android/`. Necesita JDK 17, el SDK y el NDK de Android, y `cargo-ndk`. `nix develop .#android` los configura.
 
@@ -107,10 +110,6 @@ La app de Android está en `android/`. Necesita JDK 17, el SDK y el NDK de Andro
 android/gradlew -p android :app:assembleFossDebug   # sin anuncios ni librerías propietarias
 android/gradlew -p android :app:assemblePlayDebug   # versión de Google Play, con anuncios de prueba de Google
 ```
-
-### FastEnhancer Base experimental
-
-Esta rama añade un denoiser de escritorio opcional que las versiones de lanzamiento, los instaladores y los paquetes no incluyen. Para probarlo localmente, consulta [FastEnhancer Base experimental](docs/fastenhancer.es.md).
 
 ## Apoyo
 

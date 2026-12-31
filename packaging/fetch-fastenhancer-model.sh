@@ -1,9 +1,9 @@
 #!/bin/sh
 # Download the experimental FastEnhancer Base weights and verify them.
 # No runtime or model downloads happen in litzd itself.
-# Usage: packaging/fetch-fastenhancer-models.sh DIR
+# Usage: packaging/fetch-fastenhancer-model.sh DIR
 set -eu
-dir=${1:?usage: fetch-fastenhancer-models.sh DIR}
+dir=${1:?usage: fetch-fastenhancer-model.sh DIR}
 rev=cdbef813926596e422b1e3854feed01396ab6dd7
 hash=1875884b9643d5e41024cd108cf180a6223e7a499d3252f03fd9afa9d8ea703d
 mkdir -p "$dir"

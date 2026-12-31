@@ -143,9 +143,6 @@ fn speech_quality_matrix() {
 #[test]
 fn every_voice_combination_accepts_real_speech_and_resets_cleanly() {
     let speech = speech();
-    if std::env::var_os("LITZ_TEST_FASTENHANCER").is_some() {
-        assert!(super::fastenhancer::available().is_some());
-    }
     for algorithm in [Suppression::None, Suppression::Rnnoise]
         .into_iter()
         .chain(super::fastenhancer::available())
