@@ -2,6 +2,7 @@
 //! src/fastenhancer.rs at 20d949d6ea34a265ed72dc2f0b03970623849e4b.
 //! BSD-3-Clause; see THIRD_PARTY_NOTICES.
 
+#[cfg(not(feature = "fastenhancer"))]
 use super::worker::Result;
 #[cfg(not(feature = "fastenhancer"))]
 use litz_core::protocol::FRAME;
@@ -18,27 +19,10 @@ fn model_path() -> Option<PathBuf> {
     None
 }
 
-fn runtime_path() -> Result<PathBuf> {
-    let path = std::env::var_os("ORT_DYLIB_PATH")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            "FastEnhancer requires ONNX Runtime 1.24 or later; \
-             set ORT_DYLIB_PATH to the CPU runtime library"
-                .to_string()
-        })?;
-    let path = PathBuf::from(path);
-    if !path.is_absolute() || !path.is_file() {
-        return Err(
-            "ORT_DYLIB_PATH must be an absolute path to an existing ONNX Runtime library".into(),
-        );
-    }
-    Ok(path)
-}
-
-// No runtime load here: capabilities are published on every state round
-// trip, and loading belongs to worker preparation.
 pub fn available() -> Option<Suppression> {
-    (runtime_path().is_ok() && model_path().is_some()).then_some(Suppression::FastEnhancerBase)
+    model_path()
+        .is_some()
+        .then_some(Suppression::FastEnhancerBase)
 }
 
 #[cfg(feature = "fastenhancer")]
@@ -67,13 +51,11 @@ impl Adapter {
 mod implementation {
     use super::super::suppression::FASTENHANCER_LATENCY as LATENCY;
     use super::super::worker::Result;
-    use super::{model_path, runtime_path};
+    use super::model_path;
     use litz_core::protocol::FRAME;
-    use ort::{
-        session::{Session, SessionInputs},
-        value::{Outlet, TensorElementType, TensorRef, ValueType},
-    };
-    use std::{borrow::Cow, collections::VecDeque, fs, path::Path};
+    use std::{collections::VecDeque, path::Path, sync::Arc};
+    use tract_onnx::prelude::*;
+    use tract_onnx::tract_hir::internal::DimLike;
 
     const HOP: usize = 512;
     const CACHE_COUNT: usize = 5;
@@ -128,15 +110,15 @@ mod implementation {
     }
 
     struct Cache {
-        input: String,
-        output: String,
-        shape: Vec<i64>,
+        shape: Vec<usize>,
         state: Vec<f32>,
         next: Vec<f32>,
     }
 
     struct FastEnhancer {
-        session: Session,
+        model: Arc<TypedRunnableModel>,
+        inputs: Vec<usize>,
+        outputs: Vec<usize>,
         cache: Vec<Cache>,
         frame: Vec<f32>,
         pending: usize,
@@ -145,77 +127,104 @@ mod implementation {
         failed: bool,
     }
 
-    fn tensor_shape(value: &Outlet) -> Result<&[i64]> {
-        match value.dtype() {
-            ValueType::Tensor {
-                ty: TensorElementType::Float32,
-                shape,
-                ..
-            } if !shape.is_empty() && shape.iter().all(|n| *n > 0) => Ok(shape),
-            _ => Err(format!(
-                "{} must be a fixed-shape float32 tensor",
-                value.name()
-            )),
+    fn fact_shape(fact: &TypedFact) -> Result<Vec<usize>> {
+        fact.shape
+            .iter()
+            .map(|dim| dim.to_usize().map_err(|_| "dynamic ONNX shape".to_string()))
+            .collect()
+    }
+
+    fn source_of(name: &str, wav: &str, prefix: &str) -> Option<usize> {
+        if name == wav {
+            Some(0)
+        } else {
+            name.strip_prefix(prefix)?
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| (index < CACHE_COUNT).then_some(index + 1))
         }
     }
 
-    fn find_outlet<'a>(outlets: &'a [Outlet], name: &str) -> Result<&'a Outlet> {
-        outlets
-            .iter()
-            .find(|value| value.name() == name)
-            .ok_or_else(|| format!("missing ONNX tensor: {name}"))
+    fn is_permutation(sources: &[usize]) -> bool {
+        let mut sorted = sources.to_vec();
+        sorted.sort_unstable();
+        sorted == (0..=CACHE_COUNT).collect::<Vec<usize>>()
     }
 
     impl FastEnhancer {
         fn from_path(path: impl AsRef<Path>) -> Result<Self> {
-            let path = path.as_ref();
-            let bytes = fs::read(path)
-                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-            ort::init_from(runtime_path()?)
-                .map_err(|error| format!("could not load ONNX Runtime: {error}"))?
-                .commit();
-            let mut builder = Session::builder().map_err(|e| e.to_string())?;
-            builder = builder
-                .with_no_environment_execution_providers()
+            let typed = tract_onnx::onnx()
+                .model_for_path(path)
+                .map_err(|e| e.to_string())?
+                .into_typed()
                 .map_err(|e| e.to_string())?;
-            builder = builder.with_intra_threads(1).map_err(|e| e.to_string())?;
-            builder = builder.with_inter_threads(1).map_err(|e| e.to_string())?;
-            let session = builder
-                .commit_from_memory(&bytes)
-                .map_err(|e| e.to_string())?;
-            let inputs = session.inputs();
-            let outputs = session.outputs();
-            if inputs.len() != CACHE_COUNT + 1
-                || outputs.len() != inputs.len()
-                || tensor_shape(find_outlet(inputs, "wav_in")?)? != [1, HOP as i64]
-                || tensor_shape(find_outlet(outputs, "wav_out")?)? != [1, HOP as i64]
+            let input_outlets = typed.input_outlets().map_err(|e| e.to_string())?;
+            let output_outlets = typed.output_outlets().map_err(|e| e.to_string())?;
+            if input_outlets.len() != CACHE_COUNT + 1 || output_outlets.len() != input_outlets.len()
             {
                 return Err("unexpected ONNX stream signature".into());
             }
-            let mut cache = Vec::with_capacity(inputs.len() - 1);
-            for index in 0..inputs.len() - 1 {
-                let input = format!("cache_in_{index}");
-                let output = format!("cache_out_{index}");
-                let shape = tensor_shape(find_outlet(inputs, &input)?)?;
-                if shape != tensor_shape(find_outlet(outputs, &output)?)?
-                    || (index < 2 && shape != [1, HOP as i64])
-                {
-                    return Err(format!("unexpected cache shape: {input}"));
+            let mut inputs = Vec::with_capacity(input_outlets.len());
+            let mut cache_shapes: Vec<Option<Vec<usize>>> = Vec::with_capacity(CACHE_COUNT);
+            cache_shapes.resize_with(CACHE_COUNT, || None);
+            for outlet in input_outlets {
+                let name = &typed.node(outlet.node).name;
+                let shape = fact_shape(typed.outlet_fact(*outlet).map_err(|e| e.to_string())?)?;
+                let src = source_of(name, "wav_in", "cache_in_")
+                    .ok_or_else(|| format!("unexpected ONNX input: {name}"))?;
+                if src == 0 {
+                    if shape != [1, HOP] {
+                        return Err("unexpected wav_in shape".into());
+                    }
+                } else {
+                    cache_shapes[src - 1] = Some(shape);
                 }
-                let len = shape
-                    .iter()
-                    .try_fold(1_usize, |n, &dim| n.checked_mul(dim as usize))
-                    .ok_or_else(|| "ONNX cache is too large".to_string())?;
-                cache.push(Cache {
-                    input,
-                    output,
-                    shape: shape.to_vec(),
-                    state: vec![0.0; len],
-                    next: vec![0.0; len],
-                });
+                inputs.push(src);
             }
+            let mut outputs = Vec::with_capacity(output_outlets.len());
+            for outlet in output_outlets {
+                let name = typed
+                    .outlet_label(*outlet)
+                    .unwrap_or(typed.node(outlet.node).name.as_str());
+                let shape = fact_shape(typed.outlet_fact(*outlet).map_err(|e| e.to_string())?)?;
+                let src = source_of(name, "wav_out", "cache_out_")
+                    .ok_or_else(|| format!("unexpected ONNX output: {name}"))?;
+                if src == 0 {
+                    if shape != [1, HOP] {
+                        return Err("unexpected wav_out shape".into());
+                    }
+                } else if cache_shapes[src - 1].as_ref() != Some(&shape) {
+                    return Err(format!("unexpected cache shape: {name}"));
+                }
+                outputs.push(src);
+            }
+            if !is_permutation(&inputs) || !is_permutation(&outputs) {
+                return Err("unexpected ONNX stream signature".into());
+            }
+            let cache = cache_shapes
+                .into_iter()
+                .map(|shape| {
+                    let shape = shape.ok_or_else(|| "missing ONNX cache".to_string())?;
+                    let len = shape
+                        .iter()
+                        .try_fold(1usize, |n, &dim| n.checked_mul(dim))
+                        .ok_or_else(|| "ONNX cache is too large".to_string())?;
+                    Ok(Cache {
+                        shape,
+                        state: vec![0.0; len],
+                        next: vec![0.0; len],
+                    })
+                })
+                .collect::<Result<Vec<Cache>>>()?;
+            let model = typed
+                .into_optimized()
+                .map_err(|e| e.to_string())?
+                .into_runnable()
+                .map_err(|e| e.to_string())?;
             Ok(Self {
-                session,
+                model,
+                inputs,
+                outputs,
                 cache,
                 frame: vec![0.0; HOP],
                 pending: 0,
@@ -257,34 +266,48 @@ mod implementation {
 
         fn emit(&mut self, output: &mut Vec<f32>) -> Result<()> {
             self.failed = true;
-            let wav =
-                TensorRef::from_array_view(([1_usize, self.frame.len()], self.frame.as_slice()))
-                    .map_err(|e| e.to_string())?;
-            let mut inputs = Vec::with_capacity(self.cache.len() + 1);
-            inputs.push((Cow::Borrowed("wav_in"), wav.into()));
-            for cache in &self.cache {
-                let value =
-                    TensorRef::from_array_view((cache.shape.as_slice(), cache.state.as_slice()))
-                        .map_err(|e| e.to_string())?;
-                inputs.push((Cow::Borrowed(cache.input.as_str()), value.into()));
-            }
-            let results = self
-                .session
-                .run(SessionInputs::<0>::ValueMap(inputs))
+            let mut inputs = TVec::with_capacity(self.inputs.len());
+            for &src in &self.inputs {
+                let tensor = if src == 0 {
+                    Tensor::from_shape(&[1, self.frame.len()], &self.frame)
+                } else {
+                    let cache = &self.cache[src - 1];
+                    Tensor::from_shape(&cache.shape, &cache.state)
+                }
                 .map_err(|e| e.to_string())?;
-            let wav = output_tensor(&results, "wav_out", self.frame.len())?;
-            for cache in &mut self.cache {
-                cache.next.copy_from_slice(output_tensor(
-                    &results,
-                    &cache.output,
-                    cache.state.len(),
-                )?);
+                inputs.push(tensor.into());
             }
-            let skip = self.skip.min(wav.len());
-            self.skip -= skip;
-            let count = (wav.len() - skip).min(self.remaining);
-            output.extend_from_slice(&wav[skip..skip + count]);
-            self.remaining -= count;
+            let outputs = self.model.run(inputs).map_err(|e| e.to_string())?;
+            if outputs.len() != self.outputs.len() {
+                return Err("unexpected ONNX output count".into());
+            }
+            for (i, &src) in self.outputs.iter().enumerate() {
+                let tensor = outputs[i].cast_to::<f32>().map_err(|e| e.to_string())?;
+                let samples = tensor
+                    .try_as_plain_ram()
+                    .map_err(|e| e.to_string())?
+                    .as_slice::<f32>()
+                    .map_err(|e| e.to_string())?;
+                if samples.iter().any(|value| !value.is_finite()) {
+                    return Err("invalid ONNX output".into());
+                }
+                if src == 0 {
+                    if samples.len() != self.frame.len() {
+                        return Err("unexpected wav_out length".into());
+                    }
+                    let skip = self.skip.min(samples.len());
+                    self.skip -= skip;
+                    let count = (samples.len() - skip).min(self.remaining);
+                    output.extend_from_slice(&samples[skip..skip + count]);
+                    self.remaining -= count;
+                } else {
+                    let cache = &mut self.cache[src - 1];
+                    if samples.len() != cache.state.len() {
+                        return Err("unexpected ONNX cache length".into());
+                    }
+                    cache.next.copy_from_slice(samples);
+                }
+            }
             self.pending = 0;
             for cache in &mut self.cache {
                 std::mem::swap(&mut cache.state, &mut cache.next);
@@ -292,22 +315,6 @@ mod implementation {
             self.failed = false;
             Ok(())
         }
-    }
-
-    fn output_tensor<'a>(
-        outputs: &'a ort::session::SessionOutputs<'_>,
-        name: &str,
-        len: usize,
-    ) -> Result<&'a [f32]> {
-        let (_, values) = outputs
-            .get(name)
-            .ok_or_else(|| format!("missing ONNX output: {name}"))?
-            .try_extract_tensor::<f32>()
-            .map_err(|e| e.to_string())?;
-        if values.len() != len || values.iter().any(|value| !value.is_finite()) {
-            return Err(format!("invalid ONNX output: {name}"));
-        }
-        Ok(values)
     }
 
     #[cfg(test)]
@@ -335,7 +342,7 @@ mod implementation {
                     std::env::var_os("LITZ_TEST_FASTENHANCER").is_none(),
                     "the Base test model must be installed"
                 );
-                eprintln!("skipping FastEnhancer adapter test: model or runtime not installed");
+                eprintln!("skipping FastEnhancer adapter test: model not installed");
                 return;
             }
             let path = model_path().unwrap();

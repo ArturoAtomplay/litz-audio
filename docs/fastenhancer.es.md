@@ -20,24 +20,18 @@ en el README). Las versiones antiguas de la app no entienden la opción
 `fast_enhancer_base`, así que usa versiones experimentales correspondientes
 en el teléfono y el ordenador. El protocolo v2 no cambia.
 
-Proporciona un ONNX Runtime CPU de confianza 1.24 o posterior y los archivos
-del modelo:
+Proporciona los archivos del modelo:
 
 ```sh
 packaging/fetch-model.sh DIR                # DeepFilterNet, para que siga funcionando
 packaging/fetch-fastenhancer-models.sh DIR  # Pesos de FastEnhancer Base, SHA-256 fijado
 export LITZ_DATA_DIR=$PWD/DIR
-export ORT_DYLIB_PATH=/ruta/absoluta/a/libonnxruntime.so  # .dll en Windows
 ```
 
-Verifica la descarga de ONNX Runtime con la suma de verificación del
-proveedor. El CI prueba la 1.32.0 fijada para Linux/Windows x86_64; ver
-`packaging/onnxruntime-ci-requirements.txt`.
-
-`ORT_DYLIB_PATH` debe estar en el entorno del proceso `litzd`. La app ofrece
-Base solo cuando el servicio se compiló con la feature y están presentes
-tanto la biblioteca de runtime como `base.onnx`. En NixOS,
-`pkgs.onnxruntime` proporciona esa biblioteca.
+La inferencia corre sobre tract, el mismo motor que usa DeepFilterNet, así
+que no hace falta ninguna biblioteca de runtime separada. La app ofrece
+Base solo cuando el servicio se compiló con la feature y `base.onnx` está
+presente.
 
 ## Comportamiento y auditoría
 

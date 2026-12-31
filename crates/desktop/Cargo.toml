@@ -10,7 +10,7 @@ publish = false
 test-tone = []
 # Experimental, local evaluation only. Release workflows and packaging never
 # enable it, and it ships no weights. See docs/fastenhancer.md.
-fastenhancer = ["dep:ort"]
+fastenhancer = []
 
 [dependencies]
 litz-core = { path = "../core" }
@@ -23,7 +23,6 @@ rcgen.workspace = true
 getrandom.workspace = true
 rtrb.workspace = true
 nnnoiseless = { version = "=0.5.2", default-features = false }
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic"], optional = true }
 # Pinned so deep_filter and this crate share a single tract and ndarray
 # version; the two must move together across tract minor releases.
 tract-core = "=0.23.12"

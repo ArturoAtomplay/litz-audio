@@ -18,23 +18,17 @@ Older phone builds do not understand the `fast_enhancer_base` option, so use
 matching experimental builds on the phone and the computer. Protocol v2 is
 unchanged.
 
-Provide a trusted CPU ONNX Runtime 1.24 or newer and the model files:
+Provide the model files:
 
 ```sh
 packaging/fetch-model.sh DIR                # DeepFilterNet, to keep it working
 packaging/fetch-fastenhancer-models.sh DIR  # FastEnhancer Base weights, SHA-256 pinned
 export LITZ_DATA_DIR=$PWD/DIR
-export ORT_DYLIB_PATH=/absolute/path/to/libonnxruntime.so  # .dll on Windows
 ```
 
-Verify the ONNX Runtime download against the publisher's checksum. CI tests
-pin 1.32.0 for Linux/Windows x86_64; see
-`packaging/onnxruntime-ci-requirements.txt`.
-
-`ORT_DYLIB_PATH` must be set in the environment of the `litzd` process. The
-app offers Base only when the daemon was built with the feature and both the
-runtime library and `base.onnx` files are present. On NixOS,
-`pkgs.onnxruntime` provides that library.
+Inference runs on tract, the same engine DeepFilterNet uses, so no separate
+runtime library is needed. The app offers Base only when the daemon was
+built with the feature and `base.onnx` is present.
 
 ## Behavior and audit
 
