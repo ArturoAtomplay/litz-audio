@@ -108,6 +108,10 @@ android/gradlew -p android :app:assembleFossDebug   # no ads, no proprietary lib
 android/gradlew -p android :app:assemblePlayDebug   # Google Play version, shows Google test ads
 ```
 
+### Experimental FastEnhancer Base
+
+This branch adds an opt-in desktop denoiser that release builds, installers and packages do not ship. To try it locally, see [Experimental FastEnhancer Base](docs/fastenhancer.md).
+
 ## Support
 
 I work on Litz in my spare time. If it's useful to you, you can buy me a coffee on [Ko-fi](https://ko-fi.com/arturoatomplay). The money goes to phones for testing. Bug reports and results from your device help just as much.
@@ -117,20 +121,3 @@ I work on Litz in my spare time. If it's useful to you, you can buy me a coffee 
 GPL-3.0-or-later, with an extra permission to link the Google Mobile Ads SDK in the Google Play version. See [LICENSE](LICENSE), [LICENSE-EXCEPTION](LICENSE-EXCEPTION) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
 Also: [privacy policy](PRIVACY.md), [reporting a vulnerability](SECURITY.md), [contributing](CONTRIBUTING.md).
-
-### Experimental FastEnhancer Base
-
-This desktop-only experiment is disabled by default and not for release builds.
-Build locally using `cargo build --locked -p litzd --features fastenhancer`.
-Install a trusted CPU ONNX Runtime 1.24+ library, set `ORT_DYLIB_PATH` to its
-absolute path, run `packaging/fetch-fastenhancer-models.sh DIR` for local
-evaluation, and set `LITZ_DATA_DIR=DIR`. The app offers Base only when both
-files are present. The model hash is checked when initializing the backend.
-The daemon does not download anything, and no weights are included in Litz.
-
-The experimental weights are derived from public FastEnhancer checkpoints;
-their redistribution license is **not cleared**. See [third-party notices](THIRD_PARTY_NOTICES)
-for provenance. Protocol v2 is unchanged, but older phone builds do not
-understand the experimental option. Use matching experimental builds.
-RNNoise and DeepFilterNet remain available. The adapter adds 1,024 samples
-(21.33 ms), excluding the existing limiter, gate and transport delays.

@@ -781,7 +781,7 @@ mod tests {
         assert_eq!(long.chars().count(), MAX_MEDIA_TEXT);
     }
     #[test]
-    fn fastenhancer_suppression_modes_roundtrip() {
+    fn fastenhancer_suppression_roundtrips() {
         let algorithm = Suppression::FastEnhancerBase;
         let wire = "fast_enhancer_base";
         assert_eq!(serde_json::to_value(algorithm).unwrap(), wire);

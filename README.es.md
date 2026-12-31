@@ -108,6 +108,10 @@ android/gradlew -p android :app:assembleFossDebug   # sin anuncios ni librerías
 android/gradlew -p android :app:assemblePlayDebug   # versión de Google Play, con anuncios de prueba de Google
 ```
 
+### FastEnhancer Base experimental
+
+Esta rama añade un denoiser de escritorio opcional que las versiones de lanzamiento, los instaladores y los paquetes no incluyen. Para probarlo localmente, consulta [FastEnhancer Base experimental](docs/fastenhancer.es.md).
+
 ## Apoyo
 
 Hago Litz en mi tiempo libre. Si te sirve, puedes invitarme un café en [Ko-fi](https://ko-fi.com/arturoatomplay). Lo que llega se va en teléfonos para probar. Reportar errores o contarme cómo funciona en tu dispositivo ayuda igual.
@@ -117,16 +121,3 @@ Hago Litz en mi tiempo libre. Si te sirve, puedes invitarme un café en [Ko-fi](
 GPL-3.0-or-later, con un permiso adicional para enlazar el SDK de Google Mobile Ads en la versión de Google Play. Ver [LICENSE](LICENSE), [LICENSE-EXCEPTION](LICENSE-EXCEPTION) y [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
 
 También: [política de privacidad](PRIVACY.md), [reportar una vulnerabilidad](SECURITY.md), [cómo contribuir](CONTRIBUTING.md) (en inglés).
-
-### FastEnhancer Base experimental
-
-Esta opción de escritorio está desactivada por defecto y no es para versiones
-de lanzamiento. Para probarla localmente, compila con
-`cargo build --locked -p litzd --features fastenhancer`. Instala ONNX Runtime
-CPU 1.24+, configura su ruta absoluta en `ORT_DYLIB_PATH`, ejecuta
-`packaging/fetch-fastenhancer-models.sh DIR` y configura `LITZ_DATA_DIR=DIR`.
-Los pesos experimentales proceden de checkpoints públicos de FastEnhancer;
-su licencia de redistribución no está aclarada. No se incluyen pesos ni se
-descargan al ejecutar el servicio. Consulta [los avisos de terceros](THIRD_PARTY_NOTICES).
-Se conserva el protocolo v2; usa versiones experimentales correspondientes
-en el móvil y el escritorio. RNNoise y DeepFilterNet siguen disponibles.

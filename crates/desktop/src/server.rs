@@ -439,7 +439,9 @@ pub fn available_suppression() -> Vec<Suppression> {
     if crate::audio::voice::deep_filter_model().is_some() {
         algorithms.push(Suppression::DeepFilterNet);
     }
-    algorithms.extend(crate::audio::voice::available_fastenhancer());
+    if let Some(fastenhancer) = crate::audio::voice::available_fastenhancer() {
+        algorithms.push(fastenhancer);
+    }
     algorithms
 }
 

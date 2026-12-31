@@ -6,9 +6,9 @@ FastEnhancer Base (experimental desktop feature)
 The small inference backend is adapted from RemakeLive/nnnoiseless,
 src/fastenhancer.rs, commit 20d949d6ea34a265ed72dc2f0b03970623849e4b.
 Copyright 2026 nglmercer (RemakeLive); BSD-3-Clause. The upstream
-copyright notices, conditions and disclaimer are retained verbatim below
-(and also in licenses/fastenhancer-backend.txt). Local changes restrict the backend to
-Base and integrate it into Litz's streaming audio pipeline.
+copyright notices, conditions and disclaimer are retained verbatim below.
+Local changes restrict the backend to Base and integrate it into Litz's
+streaming audio pipeline.
 
 Copyright (c) 2020, Joe Neeman
 Copyright (c) 2017, Mozilla

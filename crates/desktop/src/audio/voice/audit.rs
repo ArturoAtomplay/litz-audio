@@ -103,7 +103,7 @@ fn speech_quality_matrix() {
             Suppression::DeepFilterNet,
         ]
         .into_iter()
-        .chain(suppression::available_fastenhancer())
+        .chain(super::fastenhancer::available())
         {
             for level in [false, true] {
                 let settings = VoiceSettings {
@@ -144,11 +144,11 @@ fn speech_quality_matrix() {
 fn every_voice_combination_accepts_real_speech_and_resets_cleanly() {
     let speech = speech();
     if std::env::var_os("LITZ_TEST_FASTENHANCER").is_some() {
-        assert_eq!(suppression::available_fastenhancer().len(), 1);
+        assert!(super::fastenhancer::available().is_some());
     }
     for algorithm in [Suppression::None, Suppression::Rnnoise]
         .into_iter()
-        .chain(suppression::available_fastenhancer())
+        .chain(super::fastenhancer::available())
     {
         for level in [false, true] {
             let settings = VoiceSettings {

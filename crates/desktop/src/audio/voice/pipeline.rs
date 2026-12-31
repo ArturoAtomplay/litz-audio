@@ -75,10 +75,7 @@ impl Pipeline {
         }
         let mut detected = *samples;
         let denoiser_speech = self.noise.process(samples)?;
-        // FastEnhancer returns delayed audio and has no VAD output. Detect speech
-        // and power from the same audio frame, not a future undelayed frame.
-        let delayed_detector = self.noise.uses_delayed_detector();
-        if delayed_detector {
+        if self.noise.output_is_delayed() {
             detected = *samples;
         }
         let power = detected.iter().map(|x| x * x).sum::<f32>() / FRAME as f32;

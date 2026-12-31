@@ -34,16 +34,6 @@ pub(super) fn model_file(filename: &str) -> Option<PathBuf> {
     .find(|path| path.is_file())
 }
 
-pub fn available_fastenhancer() -> Vec<Suppression> {
-    #[cfg(feature = "fastenhancer")]
-    {
-        super::fastenhancer::installed().collect()
-    }
-    #[cfg(not(feature = "fastenhancer"))]
-    Vec::new()
-}
-
-/// Denoises a frame in place and returns the probability that it is speech.
 pub(super) fn rnnoise(state: &mut DenoiseState, samples: &mut [f32; FRAME]) -> f32 {
     // RNNoise uses signed 16-bit amplitude, represented as floats.
     let input = samples.map(|sample| sample * 32768.0);
@@ -57,8 +47,7 @@ pub(super) fn rnnoise(state: &mut DenoiseState, samples: &mut [f32; FRAME]) -> f
 pub(super) enum Processor {
     None,
     Rnnoise(Box<DenoiseState<'static>>),
-    #[cfg(feature = "fastenhancer")]
-    FastEnhancer(Box<super::fastenhancer::Processor>),
+    FastEnhancer(Box<super::fastenhancer::Adapter>),
     DeepFilterNet {
         active: Box<df::tract::DfTract>,
         pristine: Box<df::tract::DfTract>,
@@ -70,16 +59,7 @@ impl Processor {
             Suppression::None => Self::None,
             Suppression::Rnnoise => Self::Rnnoise(DenoiseState::new()),
             Suppression::FastEnhancerBase => {
-                #[cfg(feature = "fastenhancer")]
-                {
-                    Self::FastEnhancer(Box::new(super::fastenhancer::Processor::try_new(
-                        algorithm,
-                    )?))
-                }
-                #[cfg(not(feature = "fastenhancer"))]
-                {
-                    return Err("FastEnhancer is not enabled in this build".into());
-                }
+                Self::FastEnhancer(Box::new(super::fastenhancer::Adapter::try_new()?))
             }
             Suppression::DeepFilterNet => {
                 let path = deep_filter_model().ok_or("DeepFilterNet model not installed")?;
@@ -102,15 +82,12 @@ impl Processor {
             }
         })
     }
-    /// Denoises in place and returns how likely the input is speech.
     pub fn process(&mut self, samples: &mut [f32; FRAME]) -> Result<Option<f32>> {
         match self {
             Self::None => Ok(None),
             Self::Rnnoise(processor) => Ok(Some(rnnoise(processor, samples))),
-            #[cfg(feature = "fastenhancer")]
             Self::FastEnhancer(processor) => {
                 processor.process(samples)?;
-                // FastEnhancer has no VAD output; the pipeline uses its existing RNNoise detector.
                 Ok(None)
             }
             Self::DeepFilterNet { active: p, .. } => {
@@ -128,21 +105,12 @@ impl Processor {
             }
         }
     }
-    pub(super) fn uses_delayed_detector(&self) -> bool {
-        #[cfg(feature = "fastenhancer")]
-        {
-            matches!(self, Self::FastEnhancer(_))
-        }
-        #[cfg(not(feature = "fastenhancer"))]
-        {
-            false
-        }
+    pub(super) fn output_is_delayed(&self) -> bool {
+        matches!(self, Self::FastEnhancer(_))
     }
-
     pub fn reset(&mut self, algorithm: Suppression) -> Result<()> {
-        #[cfg(feature = "fastenhancer")]
         if let Self::FastEnhancer(processor) = self
-            && processor.matches(algorithm)
+            && algorithm == Suppression::FastEnhancerBase
         {
             processor.reset();
             return Ok(());
