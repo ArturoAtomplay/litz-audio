@@ -20,21 +20,21 @@ rcgen.workspace = true
 getrandom.workspace = true
 rtrb.workspace = true
 nnnoiseless = { version = "=0.5.2", default-features = false }
-# Nothing imports tract directly. deep_filter breaks with any tract after
-# 0.21.4, including 0.21.x patch releases.
-tract-core = "=0.21.4"
-tract-onnx = "=0.21.4"
-tract-pulse = "=0.21.4"
-tract-hir = "=0.21.4"
-ndarray = "=0.15.6"
-deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, features = ["tract"] }
+# Pinned so deep_filter and this crate share a single tract and ndarray
+# version; the two must move together across tract minor releases.
+tract-core = "=0.23.12"
+tract-onnx = "=0.23.12"
+tract-pulse = "=0.23.12"
+tract-hir = "=0.23.12"
+ndarray = "=0.17.2"
+deep_filter = { git = "https://github.com/ArturoAtomplay/DeepFilterNet", rev = "8e079efced950efb70e8f53da8863d4a7f3faab4", default-features = false, features = ["tract"] }
 mdns-sd = "=0.23.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire.workspace = true
 libpulse-binding = "=2.30.1"
 libc = "=0.2.192"
-zbus = { version = "=6.9.0", default-features = false, features = ["tokio", "proxy"] }
+zbus = { version = "=6.10.0", default-features = false, features = ["tokio", "proxy"] }
 futures-lite = { version = "=2.7.0", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
@@ -44,7 +44,7 @@ windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = ["ApplicationModel", "Data_Xml_Dom", "Foundation", "Media_Control", "UI_Notifications", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Registry", "Win32_System_Variant", "Win32_UI_Notifications", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-zbus = { version = "=6.9.0", default-features = false, features = ["tokio", "proxy", "service"] }
+zbus = { version = "=6.10.0", default-features = false, features = ["tokio", "proxy", "service"] }
 
 [lints]
 workspace = true
