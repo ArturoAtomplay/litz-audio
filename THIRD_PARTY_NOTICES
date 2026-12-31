@@ -39,8 +39,11 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 DeepFilterNet3 / libDF — https://github.com/Rikorose/DeepFilterNet
-Revision d375b2d8309e0935d165700c91da9de862a99c31; the upstream DFN3 model
-ships as share/litz/DeepFilterNet3_onnx.tar.gz under the same license.
+libDF code: ArturoAtomplay fork revision
+8e079efced950efb70e8f53da8863d4a7f3faab4 (tract 0.23 refresh of upstream
+PR #695 over d375b2d8309e0935d165700c91da9de862a99c31). The upstream DFN3
+model (d375b2d8309e0935d165700c91da9de862a99c31) ships as
+share/litz/DeepFilterNet3_onnx.tar.gz under the same license.
 ----------------------------------------
 
 The MIT License (MIT)

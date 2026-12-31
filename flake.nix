@@ -22,10 +22,10 @@
       # Same revision as the deep_filter git dependency; litzd loads its
       # DFN3 model at runtime from share/litz.
       deepFilterNet = pkgs.fetchFromGitHub {
-        owner = "Rikorose";
+        owner = "ArturoAtomplay";
         repo = "DeepFilterNet";
-        rev = "d375b2d8309e0935d165700c91da9de862a99c31";
-        sha256 = "sha256-JxvK5/PX29o23Pq9cNpTSyuAB7j9HszzDGHC2fOw74Y=";
+        rev = "8e079efced950efb70e8f53da8863d4a7f3faab4";
+        sha256 = "sha256-4uX1MxpcaqvOxYEfZ8Cr8piGEkNRNt313Q82Q3hFxx8=";
       };
       modelDir = "${deepFilterNet}/models";
       androidTargets = {
@@ -57,7 +57,7 @@
           src = self;
           cargoLock = {
             lockFile = ./Cargo.lock;
-            outputHashes."deep_filter-0.5.7-pre" = "sha256-JxvK5/PX29o23Pq9cNpTSyuAB7j9HszzDGHC2fOw74Y=";
+            outputHashes."deep_filter-0.5.7-pre" = "sha256-4uX1MxpcaqvOxYEfZ8Cr8piGEkNRNt313Q82Q3hFxx8=";
           };
           cargoBuildFlags = [
             "-p"

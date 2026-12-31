@@ -20,14 +20,14 @@ rcgen.workspace = true
 getrandom.workspace = true
 rtrb.workspace = true
 nnnoiseless = { version = "=0.5.2", default-features = false }
-# Nothing imports tract directly. deep_filter breaks with any tract after
-# 0.21.4, including 0.21.x patch releases.
-tract-core = "=0.21.4"
-tract-onnx = "=0.21.4"
-tract-pulse = "=0.21.4"
-tract-hir = "=0.21.4"
-ndarray = "=0.15.6"
-deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", rev = "d375b2d8309e0935d165700c91da9de862a99c31", default-features = false, features = ["tract"] }
+# Pinned so deep_filter and this crate share a single tract and ndarray
+# version; the two must move together across tract minor releases.
+tract-core = "=0.23.12"
+tract-onnx = "=0.23.12"
+tract-pulse = "=0.23.12"
+tract-hir = "=0.23.12"
+ndarray = "=0.17.2"
+deep_filter = { git = "https://github.com/ArturoAtomplay/DeepFilterNet", rev = "8e079efced950efb70e8f53da8863d4a7f3faab4", default-features = false, features = ["tract"] }
 mdns-sd = "=0.23.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
